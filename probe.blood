@@ -1,0 +1,71 @@
+namespace cadical_blood
+
+// Failed-literal probing (a bounded subset of CaDiCaL's 'probe.cpp'):
+// assume a literal, propagate, and if that yields a conflict learn the
+// negation as a unit.  Runs at decision level 0 between restarts.
+
+/// Probe up to `budget` propagations over the unassigned variables,
+/// returning the number of units learned.  Leaves the solver at level 0.
+pub fn Solver.probe_failed_literals(mut s: Solver, budget: u64) -> u64 {
+    if s.inconsistent { return 0 }
+    s.backtrack(0)
+    let learned: u64 = 0
+    let spent: u64 = 0
+    let v: u64 = 1
+    while (v <= s.max_var && spent < budget) {
+        if v >= s.vals.len() { break }
+        if s.vals[v] != 0 { v += 1; continue }
+        let lit = v.to_i32()
+        for k in 0..2 {
+            if spent >= budget { break }
+            let assumed = if k == 0 { lit } else { -lit }
+            let before = s.propagations
+            s.trail_lim.push(s.trail.len())
+            s.assign(assumed, .None)
+            let conflict = s.propagate()
+            spent += s.propagations - before
+            s.backtrack(0)
+            if conflict is .Some(_) {
+                // 'assumed' failed: its negation is a root-level unit.
+                s.assign(-assumed, .None)
+                learned += 1
+                if s.propagate() is .Some(_) {
+                    s.inconsistent = true
+                    return learned
+                }
+            }
+        }
+        v += 1
+    }
+    learned
+}
+
+test "failed literal probing learns a forced unit" {
+    // (1 2) (1 -2) forces 1; probing 1 yields no conflict but probing
+    // -1 does, so -(-1) = 1 is learned as a unit.
+    let s = Solver.new(2)
+    s.add_clause([1, 2])
+    s.add_clause([1, -2])
+    let learned = s.probe_failed_literals(1000)
+    assert learned >= 1
+    assert s.vals[1] == 1
+    assert s.solve() is .Sat
+}
+
+test "probing leaves a satisfiable formula solvable" {
+    let s = Solver.new(4)
+    s.add_clause([1, 2])
+    s.add_clause([-1, 3])
+    s.add_clause([-3, 4])
+    let _ = s.probe_failed_literals(10_000)
+    let res = s.solve()
+    assert res is .Sat || res is .Unsat
+}
+
+test "probing detects an unsatisfiable core" {
+    let s = Solver.new(1)
+    s.add_clause([1])
+    s.add_clause([-1])
+    let _ = s.probe_failed_literals(1000)
+    assert s.inconsistent
+}

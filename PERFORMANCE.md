@@ -26,6 +26,7 @@ Geomean **~0.71x** of C++ (Blood faster overall). The one sustained loss is
 | Same with cap `max_var/20`, every 20k conflicts | phpseq12 112 s |
 | Growing the reduction interval (`2000 + 500*reductions`) | phpseq12 27 -> 49 s (php10_9 5.0 -> 4.1 s) |
 | Elimination-only during search with CaDiCaL-style growing bound (2, 4, 8, ...) every 10k conflicts | identical conflict counts on add1024/phpseq12 (the bound never reaches anything that matters) plus per-round overhead: add1024 11.0 -> 11.5 s, prime4294967297 3.71 -> 3.90 s |
+| Failed-literal probing during search (`probe.blood`, kept but not scheduled) | 2k-round every 20k: phpseq12 conflicts -21% but php10_9 5.0 -> 5.6 s, prime4294967297 +5%. 500-budget every 50k: php10_9 3.1 s but phpseq12 44.5 s. No schedule wins on both |
 | Disabling clause reduction entirely | add1024 conflicts 209k -> 35k but php10_9 5.0 -> 17.5 s, phpseq12 timeout |
 | Variable cap / elimination bound growth / occurrence bound 20-50 | all worse on the prime family |
 
