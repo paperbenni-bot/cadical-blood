@@ -14,8 +14,9 @@ pub struct Solved {
 pub struct CliOptions {
     /// Input file, or `.None` to read stdin.
     pub file: Option<str> = .None
-    /// Run subsumption/elimination before search.
-    pub preprocess: bool = false
+    /// Run subsumption/elimination before search (the default; use
+    /// --no-preprocess to skip it).
+    pub preprocess: bool = true
     /// Flip budget of the local-search phase (0 disables it).
     pub walk: u64 = 0
 }
@@ -28,6 +29,8 @@ pub fn parse_args(args: Vec<str>) -> CliOptions {
     for arg in args {
         if arg == "--preprocess" {
             opts.preprocess = true
+        } else if arg == "--no-preprocess" {
+            opts.preprocess = false
         } else if arg == "--walk" {
             opts.walk = 100_000
         } else if arg.starts_with("--walk=") {
