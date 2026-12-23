@@ -1,0 +1,493 @@
+namespace cadical_blood
+
+// Blood's verification features applied to the SAT solver core.
+//
+// What is machine-checked here
+// ----------------------------
+// * Refinement types (`where`): `NonZeroLit` (a literal is never 0 and
+//   never i32.MIN, so negation is total), `NonZeroVar` (1-based variables)
+//   and `SmallVar` (a bound for the model-checked small runs).  The
+//   compiler proves a `where` rule at construction sites when the value is
+//   a literal or guarded on that path; otherwise `T.check(x)` is the
+//   explicit runtime conversion.
+// * Contracts (`requires`/`ensures`) on free functions: `at` proves its
+//   index in bounds before `xs[i]`, `add_exact` proves `a + b` cannot
+//   overflow and states the exact result.  The same clauses feed the
+//   bounds prover / LLVM optimizer, so the checks they justify disappear
+//   from the body (`blood profile contracts.blood --prove` reports
+//   `PROVED Index` for `at` and `CHECKED Index` for `at_plain`).  A
+//   violated contract traps (`requires_violation` / `ensures_violation`);
+//   a test below observes a `requires` violation in a forked child.
+// * Model checking (`pkg/verify`) of two solver invariants over small
+//   abstractions: the VSIDS heap (pos[heap[p]] == p) and the two-watched-
+//   literal scheme (a unit/conflicting clause keeps a false watched
+//   literal in its watch list).  For each model a *mutant* is explored too
+//   and the invariant must catch it (`verify.breaks(...).assert_caught()`).
+//
+// What is NOT verified (honest limits)
+// -----------------------------------
+// Model checking proves properties of the *abstractions* below, not of
+// solver.blood: there is no refinement proof connecting a 3-element heap
+// model to `Solver.heap_up`/`heap_down`, nor a 2-clause watch model to
+// `Solver.propagate`.  A heap model proves the index invariant is
+// maintainable by swaps; it says nothing about the activity comparator or
+// VSIDS termination.  The watch model proves the watch-list discipline for
+// two 2-literal clauses; it does not cover learned clauses, garbage
+// collection of watches, or the reason/backtrack machinery.  Full CDCL
+// correctness (soundness and completeness of 1-UIP analysis, restarts,
+// assumptions, database reduction) would need a much richer model and is
+// out of reach here.  Refinement types and contracts likewise check
+// individual invariants at individual boundaries, not global solver
+// correctness.
+
+// ---------------------------------------------------------------------------
+// Refinement types used for real
+// ---------------------------------------------------------------------------
+
+/// A solver literal that is never 0 (0 terminates a DIMACS clause) and
+/// never `i32.MIN`, whose negation is not representable.
+pub type NonZeroLit = i32 where self != 0 && self != std.i32.MIN
+
+/// A 1-based variable number, as clauses and models store them.
+pub type NonZeroVar = u64 where self != 0
+
+/// A decision level / variable count for a model-checked small run.
+pub type SmallVar = u64 where self <= 64
+
+/// Build a literal from a 1-based variable and a polarity.  `to_i32`
+/// loses the guard's proof, so this is the honest boundary where the
+/// checker cannot prove the rule: `.check` converts at runtime.
+pub fn lit_of_var(var: u64, positive: bool) -> Option<NonZeroLit> {
+    if var == 0 || var > std.i32.MAX.to_u64() { return .None }
+    let v: i32 = var.to_i32()
+    NonZeroLit.check(if positive { v } else { -v })
+}
+
+/// A model entry (`-1` false, `0` unassigned, `1` true) and a 1-based
+/// variable to a solver literal.  Unassigned variables have no literal.
+pub fn model_literal(assignment: i8, var: u64) -> Option<NonZeroLit> {
+    if assignment == 0 { return .None }
+    lit_of_var(var, assignment > 0)
+}
+
+/// Negating a `NonZeroLit` stays in the type: `self != 0` gives `-lit != 0`
+/// and the `i32.MIN` conjunct rules out the one unrepresentable negation.
+/// The checker proves both conjuncts from `lit`'s refinement, so no
+/// runtime check is emitted at the constructor.
+pub fn lit_negate(lit: NonZeroLit) -> NonZeroLit {
+    NonZeroLit(-lit)
+}
+
+/// The solver's current decision level as a `SmallVar`: only valid for
+/// the small model-checked runs, and the guard proves the rule.
+pub fn small_level(s: Solver) -> Option<SmallVar> {
+    let level = s.level()
+    if level <= 64 { .Some(SmallVar(level)) } else { .None }
+}
+
+/// A literal read back from the solver's trail, refined: the trail never
+/// stores 0.  The checker cannot know that invariant across the solver,
+/// so `.check` is the runtime conversion at this boundary.
+pub fn trail_literal(s: Solver, k: u64) -> Option<NonZeroLit> {
+    if k >= s.trail.len() { return .None }
+    NonZeroLit.check(s.trail[k])
+}
+
+/// A parsed DIMACS variable token.  The explicit `v == 0` guard is what
+/// lets the checker prove the `where` rule at the constructor: the type
+/// carries the invariant, not the caller.
+pub fn parsed_var(token: i64) -> Option<NonZeroVar> {
+    if token <= 0 || token > std.i32.MAX.to_i64() { return .None }
+    let v: u64 = token.to_u64()
+    if v == 0 { return .None }
+    .Some(NonZeroVar(v))
+}
+
+/// A variable count for a model-checked run, proved from the guard.
+pub fn small_var(n: u64) -> Option<SmallVar> {
+    if n <= 64 { .Some(SmallVar(n)) } else { .None }
+}
+
+/// Path-sensitive construction on a signed base: a literal is only a
+/// `NonZeroLit` when it is neither 0 nor `i32.MIN`; otherwise fall back to
+/// a literal the checker accepts outright.
+pub fn sanitize_lit(lit: i32) -> NonZeroLit {
+    if lit != 0 && lit != std.i32.MIN { NonZeroLit(lit) } else { NonZeroLit(1) }
+}
+
+// ---------------------------------------------------------------------------
+// Contracts: requires / ensures
+// ---------------------------------------------------------------------------
+
+/// Contracted indexing: `requires i < xs.len()` is the proof the body
+/// needs, so `xs[i]` carries no bounds check.  Callers that cannot prove
+/// the bound get a `requires_violation` naming this call site.
+pub fn at(xs: [u64], i: u64) -> u64 requires i < xs.len() {
+    xs[i]
+}
+
+/// The same body without the contract keeps its runtime bounds check.
+pub fn at_plain(xs: [u64], i: u64) -> u64 {
+    xs[i]
+}
+
+/// `requires` also feeds the bounds/overflow prover: `a + b` cannot
+/// overflow under the premise, and `ensures` states the result exactly.
+pub fn add_exact(a: u64, b: u64) -> u64
+    requires a <= std.u64.MAX - b
+    ensures { r => r == a + b } {
+    a + b
+}
+
+/// `ensures` is checked on every return path of the callee.
+pub fn min_u64(a: u64, b: u64) -> u64 ensures { r => r <= a && r <= b } {
+    if a < b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "refined literals carry their invariant" {
+    let lit: NonZeroLit = NonZeroLit(7)
+    let raw: i32 = lit
+    assert raw == 7
+    assert lit_negate(lit) == -7
+    assert NonZeroLit.check(0) is .None
+    assert NonZeroLit.check(std.i32.MIN) is .None
+    assert model_literal(1, 3) is .Some(_)
+    assert model_literal(-1, 3) is .Some(_)
+    assert model_literal(0, 3) is .None
+    assert model_literal(1, 0) is .None
+    let solver = Solver.new(2)
+    assert small_level(solver) is .Some(_)
+    assert trail_literal(solver, 0) is .None
+    solver.assign(2, .None)
+    assert trail_literal(solver, 0) is .Some(_)
+    assert trail_literal(solver, 1) is .None
+}
+
+test "contracts hold on valid calls and proves stay inside" {
+    let xs: Vec<u64> = [10, 20, 30]
+    let i: u64 = 1
+    assert at(xs, i) == 20
+    assert at_plain(xs, i) == 20
+    assert add_exact(2, 3) == 5
+    assert min_u64(4, 9) == 4
+}
+
+test "a violated requires traps at the call site" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
+            let xs: Vec<u64> = [10, 20, 30]
+            let i: u64 = xs.len() + 2
+            let _ = at(xs, i)
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model checking: the VSIDS heap position invariant
+// ---------------------------------------------------------------------------
+//
+// `Solver.heap_swap` must keep `pos[heap[p]] == p`: the heap array and the
+// inverse position array are two views of the same permutation.  The model
+// below is a 3-variable heap with `Swap(i, j)` actions; the mutant swaps the
+// heap entries but forgets the position array, and the invariant must
+// report it.
+
+@derive(Eq, Hash, Copy)
+pub struct HeapState {
+    pub h0: u8
+    pub h1: u8
+    pub h2: u8
+    pub p0: u8
+    pub p1: u8
+    pub p2: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum HeapAct {
+    Swap { i: u8, j: u8 }
+}
+
+@derive(Copy)
+pub struct HeapModel {
+    /// Swap the heap but forget `pos`, like a hand-written swap with a
+    /// missing inverse update.
+    pub bug: bool
+}
+
+priv fn heap_at(s: HeapState, i: u8) -> u8 {
+    if i == 0 { s.h0 } else if i == 1 { s.h1 } else { s.h2 }
+}
+
+priv fn heap_set(s: HeapState, i: u8, v: u8) -> HeapState {
+    let out = s
+    if i == 0 { out.h0 = v } else if i == 1 { out.h1 = v } else { out.h2 = v }
+    out
+}
+
+priv fn pos_at(s: HeapState, v: u8) -> u8 {
+    if v == 0 { s.p0 } else if v == 1 { s.p1 } else { s.p2 }
+}
+
+priv fn pos_set(s: HeapState, v: u8, p: u8) -> HeapState {
+    let out = s
+    if v == 0 { out.p0 = p } else if v == 1 { out.p1 = p } else { out.p2 = p }
+    out
+}
+
+impl verify.Model<HeapState, HeapAct> for HeapModel {
+    fn init(_m: Self, mut out: Vec<HeapState>) {
+        out.push(HeapState { h0: 0, h1: 1, h2: 2, p0: 0, p1: 1, p2: 2 })
+    }
+    fn actions(_m: Self, _s: HeapState, mut out: Vec<HeapAct>) {
+        for i in 0..3u8 {
+            for j in 0..3u8 {
+                if i != j { out.push(HeapAct.Swap { i, j }) }
+            }
+        }
+    }
+    fn step(m: Self, s: HeapState, a: HeapAct) -> Option<HeapState> {
+        match a {
+            HeapAct.Swap { i, j } => {
+                if i >= 3 || j >= 3 || i == j { return .None }
+                let x = heap_at(s, i)
+                let y = heap_at(s, j)
+                let out = heap_set(s, i, y)
+                let out = heap_set(out, j, x)
+                if m.bug { return .Some(out) }
+                let out = pos_set(out, x, j)
+                .Some(pos_set(out, y, i))
+            }
+        }
+    }
+    fn check(_m: Self, s: HeapState, mut broken: Vec<verify.FailureId>) {
+        for p in 0..3u8 {
+            if pos_at(s, heap_at(s, p)) != p {
+                broken.push(verify.FailureId.invariant("heap_pos", verify.FailureKind.Custom("pos[heap[p]] != p")))
+                return
+            }
+        }
+    }
+}
+
+impl verify.Named<HeapAct> for HeapModel {
+    fn action_name(_m: Self, a: HeapAct) -> str {
+        match a {
+            HeapAct.Swap { i, j } => "swap_${i}_${j}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model checking: the two-watched-literal invariant
+// ---------------------------------------------------------------------------
+//
+// Two variables and two 2-literal clauses: c0 = (1 or 2), c1 = (-1 or 2).
+// `mask` is the watch list: bit `slot(lit) * 2 + clause` says clause watches
+// literal `lit`.  The structural invariant is that every watched literal's
+// bit is set.  The safety invariant is the propagation one: a unit or
+// conflicting clause must still be watched by a false literal, otherwise
+// `Solver.propagate` would never see it.  The mutant allows replacing a
+// watch with the clause's other watch (a duplicate), which loses the false
+// literal.
+
+@derive(Eq, Hash, Copy)
+pub struct WatchState {
+    /// Assignment of variable 1 and 2: -1 false, 0 unassigned, 1 true.
+    pub a0: i8
+    pub a1: i8
+    /// Watched literals: w<clause><slot>.
+    pub w00: i8
+    pub w01: i8
+    pub w10: i8
+    pub w11: i8
+    /// Watch-list membership bits.
+    pub mask: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum WatchAct {
+    Assign { var: u8, truth: bool }
+    Replace { clause: u8, slot: u8, lit: i8 }
+}
+
+@derive(Copy)
+pub struct WatchModel {
+    /// Allow both watches to name the same literal.
+    pub duplicate_watch: bool
+}
+
+priv fn lit_slot(lit: i8) -> u8 {
+    let v: u8 = if lit < 0 { (-lit).to_u8() } else { lit.to_u8() }
+    (v - 1) * 2 + (if lit < 0 { 1 } else { 0 })
+}
+
+priv fn lit_bit(lit: i8, clause: u8) -> u8 {
+    1 << (lit_slot(lit) * 2 + clause)
+}
+
+priv fn var_of(lit: i8) -> u8 {
+    let v: u8 = if lit < 0 { (-lit).to_u8() } else { lit.to_u8() }
+    v - 1
+}
+
+priv fn value_of(s: WatchState, var: u8) -> i8 {
+    if var == 0 { s.a0 } else { s.a1 }
+}
+
+priv fn assign_set(s: WatchState, var: u8, v: i8) -> WatchState {
+    let out = s
+    if var == 0 { out.a0 = v } else { out.a1 = v }
+    out
+}
+
+priv fn lit_is_false(s: WatchState, lit: i8) -> bool {
+    let v = value_of(s, var_of(lit))
+    if lit > 0 { v < 0 } else { v > 0 }
+}
+
+/// The `k`-th literal of clause `c` (each clause has exactly two).
+priv fn clause_lit(c: u8, k: u8) -> i8 {
+    if c == 0 {
+        if k == 0 { 1 } else { 2 }
+    } else {
+        if k == 0 { -1 } else { 2 }
+    }
+}
+
+priv fn watch_at(s: WatchState, c: u8, k: u8) -> i8 {
+    if c == 0 {
+        if k == 0 { s.w00 } else { s.w01 }
+    } else {
+        if k == 0 { s.w10 } else { s.w11 }
+    }
+}
+
+priv fn watch_set(s: WatchState, c: u8, k: u8, lit: i8) -> WatchState {
+    let out = s
+    if c == 0 {
+        if k == 0 { out.w00 = lit } else { out.w01 = lit }
+    } else {
+        if k == 0 { out.w10 = lit } else { out.w11 = lit }
+    }
+    out
+}
+
+/// 0 satisfied, 1 unit (one literal not false), 2 conflicting (all false).
+priv fn clause_status(s: WatchState, c: u8) -> u8 {
+    let open: u8 = 0
+    for k in 0..2u8 {
+        if !lit_is_false(s, clause_lit(c, k)) { open += 1 }
+    }
+    if open == 0 { 2 } else if open == 1 { 1 } else { 0 }
+}
+
+impl verify.Model<WatchState, WatchAct> for WatchModel {
+    fn init(_m: Self, mut out: Vec<WatchState>) {
+        let mask = lit_bit(1, 0) | lit_bit(2, 0) | lit_bit(-1, 1) | lit_bit(2, 1)
+        out.push(WatchState { a0: 0, a1: 0, w00: 1, w01: 2, w10: -1, w11: 2, mask })
+    }
+    fn actions(_m: Self, _s: WatchState, mut out: Vec<WatchAct>) {
+        for var in 0..2u8 {
+            out.push(WatchAct.Assign { var, truth: true })
+            out.push(WatchAct.Assign { var, truth: false })
+        }
+        for c in 0..2u8 {
+            for k in 0..2u8 {
+                for j in 0..2u8 {
+                    out.push(WatchAct.Replace { clause: c, slot: k, lit: clause_lit(c, j) })
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: WatchState, a: WatchAct) -> Option<WatchState> {
+        match a {
+            WatchAct.Assign { var, truth } => {
+                if var >= 2 || value_of(s, var) != 0 { return .None }
+                .Some(assign_set(s, var, if truth { 1 } else { -1 }))
+            }
+            WatchAct.Replace { clause, slot, lit } => {
+                if clause >= 2 || slot >= 2 { return .None }
+                if lit != clause_lit(clause, 0) && lit != clause_lit(clause, 1) { return .None }
+                let old = watch_at(s, clause, slot)
+                let other = watch_at(s, clause, 1 - slot)
+                if lit == old { return .None }
+                if lit == other && !m.duplicate_watch { return .None }
+                // A real solver only moves a watch that became false.
+                if !lit_is_false(s, old) { return .None }
+                let out = watch_set(s, clause, slot, lit)
+                out.mask = (out.mask & ~lit_bit(old, clause)) | lit_bit(lit, clause)
+                .Some(out)
+            }
+        }
+    }
+    fn check(_m: Self, s: WatchState, mut broken: Vec<verify.FailureId>) {
+        for c in 0..2u8 {
+            for k in 0..2u8 {
+                let w = watch_at(s, c, k)
+                if s.mask & lit_bit(w, c) == 0 {
+                    broken.push(verify.FailureId.invariant("watch_list", verify.FailureKind.Custom("watched literal missing from watch list")))
+                }
+            }
+        }
+        for c in 0..2u8 {
+            let status = clause_status(s, c)
+            if status == 1 || status == 2 {
+                // The invariant the propagation loop relies on: a unit or
+                // conflicting clause is in the watch list of a false
+                // watched literal, so it cannot be missed.
+                let detected = false
+                for k in 0..2u8 {
+                    let w = watch_at(s, c, k)
+                    if lit_is_false(s, w) && s.mask & lit_bit(w, c) != 0 { detected = true }
+                }
+                if !detected {
+                    broken.push(verify.FailureId.invariant("unit_watched", verify.FailureKind.Custom("unit or conflicting clause has no false watched literal in its watch list")))
+                }
+            }
+        }
+    }
+}
+
+impl verify.Named<WatchAct> for WatchModel {
+    fn action_name(_m: Self, a: WatchAct) -> str {
+        match a {
+            WatchAct.Assign { var, truth } => if truth { "assign_${var}_true" } else { "assign_${var}_false" },
+            WatchAct.Replace { clause, slot, lit } => "replace_${clause}_${slot}_$lit",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model-checking tests (budgeted)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 256)
+priv fn heap_explore(bug: bool) -> verify.Proof<HeapAct> {
+    verify.spec<HeapModel, HeapState, HeapAct>(HeapModel { bug }).try_explore(.{ name: "heap" }).verdict
+}
+
+test "the VSIDS heap model keeps pos[heap[p]] == p and catches the mutant" {
+    let good = heap_explore(false)
+    assert good is verify.Proof.Proved { .. }
+    let bad = heap_explore(true)
+    assert bad is verify.Proof.Violated { .. }
+    verify.breaks("pos_desync", bad, .{}).assert_caught()
+}
+
+@budget(max_heap_allocs: 256)
+priv fn watch_explore(duplicate_watch: bool) -> verify.Proof<WatchAct> {
+    verify.spec<WatchModel, WatchState, WatchAct>(WatchModel { duplicate_watch }).try_explore(.{ name: "watch" }).verdict
+}
+
+test "the watch model keeps unit clauses watched and catches the mutant" {
+    let good = watch_explore(false)
+    assert good is verify.Proof.Proved { .. }
+    let bad = watch_explore(true)
+    assert bad is verify.Proof.Violated { .. }
+    verify.breaks("duplicate_watch", bad, .{}).assert_caught()
+}
+

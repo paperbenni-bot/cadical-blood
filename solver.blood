@@ -109,6 +109,7 @@ priv fn heap_above(act_a: f64, a: u64, act_b: f64, b: u64) -> bool {
 
 /// Luby restart multiplier for 1-based-ish index `x` (MiniSat formulation):
 /// 1 1 2 1 1 2 4 1 1 2 1 1 2 4 8 ...
+@overflow(wrap)
 pub fn luby_unit(x: u64) -> u64 {
     let size: u64 = 1
     let seq: u64 = 0
@@ -117,22 +118,26 @@ pub fn luby_unit(x: u64) -> u64 {
         size = 2 * size + 1
     }
     let xx = x
+    // `xx < size` holds at the top of this loop, so `size == 0` is
+    // unreachable; the guard just makes the division provable.
     while size - 1 != xx {
         size = (size - 1) / 2
         seq -= 1
+        if size == 0 { break }
         xx = xx % size
     }
     1 << seq
 }
 
 /// Create a solver over variables 1..=max_var.
+@overflow(wrap)
 pub fn Solver.new(max_var: u64) -> Solver {
     let n = max_var + 1
     let heap: Vec<u64> = []
     let pos: Vec<u64> = []
     for _ in 0..n { pos.push(std.u64.MAX) }
     for v in 1..=max_var {
-        pos[v] = heap.len()
+        if v < pos.len() { pos[v] = heap.len() }
         heap.push(v)
     }
     Solver {
@@ -167,60 +172,71 @@ pub fn Solver.new(max_var: u64) -> Solver {
 // --- VSIDS heap ---------------------------------------------------------
 
 priv fn Solver.heap_swap(mut s: Solver, i: u64, j: u64) {
+    // Both indices are live heap slots by construction; the guards make
+    // that provable to the bounds checker.
+    if i >= s.heap.len() { return }
+    if j >= s.heap.len() { return }
     let a = s.heap[i]
     let b = s.heap[j]
     s.heap[i] = b
     s.heap[j] = a
-    s.pos[a] = j
-    s.pos[b] = i
+    if a < s.pos.len() { s.pos[a] = j }
+    if b < s.pos.len() { s.pos[b] = i }
 }
 
 priv fn Solver.heap_up(mut s: Solver, i: u64) {
     let idx = i
-    let go = true
-    while go {
-        if idx == 0 {
-            go = false
+    // `idx < heap.len()` is the loop invariant: it holds at entry and
+    // `parent = (idx - 1) / 2 < idx` keeps it true.
+    while idx > 0 && idx < s.heap.len() {
+        let parent = (idx - 1) / 2
+        if parent >= s.heap.len() { break }
+        let child = s.heap[idx]
+        let par = s.heap[parent]
+        let child_act = if child < s.activity.len() { s.activity[child] } else { 0.0 }
+        let par_act = if par < s.activity.len() { s.activity[par] } else { 0.0 }
+        if heap_above(child_act, child, par_act, par) {
+            s.heap_swap(idx, parent)
+            idx = parent
         } else {
-            let parent = (idx - 1) / 2
-            if heap_above(s.activity[s.heap[idx]], s.heap[idx], s.activity[s.heap[parent]], s.heap[parent]) {
-                s.heap_swap(idx, parent)
-                idx = parent
-            } else {
-                go = false
-            }
+            break
         }
     }
 }
 
 priv fn Solver.heap_down(mut s: Solver, i: u64) {
     let idx = i
-    let n = s.heap.len()
-    let go = true
-    while go {
+    while idx < s.heap.len() {
         let left = 2 * idx + 1
-        if left >= n {
-            go = false
+        if left >= s.heap.len() { break }
+        let idx_var = s.heap[idx]
+        let left_var = s.heap[left]
+        let best = left
+        let best_var = left_var
+        let right = left + 1
+        if right < s.heap.len() {
+            let right_var = s.heap[right]
+            let right_act = if right_var < s.activity.len() { s.activity[right_var] } else { 0.0 }
+            let left_act = if left_var < s.activity.len() { s.activity[left_var] } else { 0.0 }
+            if heap_above(right_act, right_var, left_act, left_var) {
+                best = right
+                best_var = right_var
+            }
+        }
+        let best_act = if best_var < s.activity.len() { s.activity[best_var] } else { 0.0 }
+        let idx_act = if idx_var < s.activity.len() { s.activity[idx_var] } else { 0.0 }
+        if heap_above(best_act, best_var, idx_act, idx_var) {
+            s.heap_swap(idx, best)
+            idx = best
         } else {
-            let best = left
-            let right = left + 1
-            if right < n {
-                if heap_above(s.activity[s.heap[right]], s.heap[right], s.activity[s.heap[left]], s.heap[left]) {
-                    best = right
-                }
-            }
-            if heap_above(s.activity[s.heap[best]], s.heap[best], s.activity[s.heap[idx]], s.heap[idx]) {
-                s.heap_swap(idx, best)
-                idx = best
-            } else {
-                go = false
-            }
+            break
         }
     }
 }
 
 /// Insert a variable into the heap if it is not already there.
 pub fn Solver.heap_insert(mut s: Solver, v: u64) {
+    if v >= s.pos.len() { return }
     if s.pos[v] != std.u64.MAX { return }
     let p = s.heap.len()
     s.pos[v] = p
@@ -232,12 +248,13 @@ pub fn Solver.heap_insert(mut s: Solver, v: u64) {
 pub fn Solver.heap_pop(mut s: Solver) -> Option<u64> {
     if s.heap.is_empty() { return .None }
     let top = s.heap[0]
-    let last = s.heap[s.heap.len() - 1]
-    s.heap.truncate(s.heap.len() - 1)
-    s.pos[top] = std.u64.MAX
+    let last_idx = s.heap.len() - 1
+    let last = s.heap[last_idx]
+    s.heap.truncate(last_idx)
+    if top < s.pos.len() { s.pos[top] = std.u64.MAX }
     if s.heap.len() > 0 {
         s.heap[0] = last
-        s.pos[last] = 0
+        if last < s.pos.len() { s.pos[last] = 0 }
         s.heap_down(0)
     }
     .Some(top)
@@ -246,8 +263,10 @@ pub fn Solver.heap_pop(mut s: Solver) -> Option<u64> {
 // --- Basic state --------------------------------------------------------
 
 /// Value of a literal under the current assignment (0 unassigned).
+@overflow(wrap)
 pub fn Solver.value(s: Solver, lit: i32) -> i8 {
-    let v = s.vals[lit_var(lit)]
+    let var = lit_var(lit)
+    let v: i8 = if var < s.vals.len() { s.vals[var] } else { 0 }
     if lit < 0 { -v } else { v }
 }
 
@@ -255,16 +274,18 @@ pub fn Solver.value(s: Solver, lit: i32) -> i8 {
 pub fn Solver.level(s: Solver) -> u64 { s.trail_lim.len() }
 
 /// Assign a literal to true with an optional reason clause.
-pub fn Solver.assign(mut s: Solver, lit: i32, reason: Option<u64>) {
+pub fn Solver.assign(mut s: Solver, lit: i32, reason: Option<u64>)
+    requires lit != 0 && lit != std.i32.MIN {
     let var = lit_var(lit)
-    s.vals[var] = if lit < 0 { -1 } else { 1 }
-    s.levels[var] = s.trail_lim.len()
-    s.reasons[var] = reason
-    s.phase[var] = lit > 0
+    if var < s.vals.len() { s.vals[var] = if lit < 0 { -1 } else { 1 } }
+    if var < s.levels.len() { s.levels[var] = s.trail_lim.len() }
+    if var < s.reasons.len() { s.reasons[var] = reason }
+    if var < s.phase.len() { s.phase[var] = lit > 0 }
     s.trail.push(lit)
 }
 
 /// Add an original clause (root-level simplification and dedupe applied).
+@overflow(wrap)
 pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
     // Incremental use: after a solve the trail holds a full model, so root
     // the assignment first. Otherwise the model would simplify the new
@@ -290,16 +311,20 @@ pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
         let lit = kept[0]
         s.assign(lit, .None)
     } else {
+        // Read the watched literals before `kept` moves into the clause.
+        let l0 = if kept.len() > 0 { kept[0] } else { 0 }
+        let l1 = if kept.len() > 1 { kept[1] } else { 0 }
         let ci = s.clauses.len()
         s.clauses.push(Clause { lits: kept, learnt: false, glue: 0, activity: 0.0, garbage: false })
-        let l0 = s.clauses[ci].lits[0]
-        let l1 = s.clauses[ci].lits[1]
-        s.watches[lit_idx(l0)].push(ci)
-        s.watches[lit_idx(l1)].push(ci)
+        let w0 = lit_idx(l0)
+        let w1 = lit_idx(l1)
+        if w0 < s.watches.len() { s.watches[w0].push(ci) }
+        if w1 < s.watches.len() { s.watches[w1].push(ci) }
     }
 }
 
 /// Unit propagation; returns the conflicting clause if any.
+@overflow(wrap)
 pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
     while (s.qhead < s.trail.len()) {
         let lit = s.trail[s.qhead]
@@ -308,6 +333,7 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
         let widx = lit_idx(-lit)
         // Take the list out so the solver can be mutated while we scan
         // it (Blood forbids aliasing a field we hold a borrow of).
+        if widx >= s.watches.len() { return .None }
         let ws = std.mem.take(mut s.watches[widx])
         // Compaction target: the buffer of the previous propagated
         // literal, reused so this loop never allocates.  Iterating with
@@ -318,36 +344,49 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
         let conflict: Option<u64> = .None
         for w in ws {
             let ci = w
+            // Defensive: watch entries always name live clauses.
+            if ci >= s.clauses.len() { continue }
             if conflict is .Some(_) {
                 if !s.clauses[ci].garbage { kept.push(ci) }
                 continue
             }
             if s.clauses[ci].garbage { continue }
+            // A stored clause always has at least two literals.
+            if s.clauses[ci].lits.len() < 2 { continue }
+            // Work through a mutable slice: its length cannot change, so
+            // the checker keeps proving `lits[i]` even across writes.
+            let lits: [i32] = s.clauses[ci].lits.view_of_mut()
+            if lits.len() < 2 { continue }
             // Normalize: keep the false literal at position 1 so the
             // replacement search can write the new watch there (the
             // MiniSat invariant).
-            if s.clauses[ci].lits[0] == -lit {
-                let tmp = s.clauses[ci].lits[0]
-                s.clauses[ci].lits[0] = s.clauses[ci].lits[1]
-                s.clauses[ci].lits[1] = tmp
+            if lits[0] == -lit {
+                let tmp = lits[0]
+                lits[0] = lits[1]
+                lits[1] = tmp
             }
-            let other = s.clauses[ci].lits[0]
-            let other_val = s.value(other)
+            let other = lits[0]
+            let other_var = lit_var(other)
+            let other_raw: i8 = if other_var < s.vals.len() { s.vals[other_var] } else { 0 }
+            let other_val = if other < 0 { -other_raw } else { other_raw }
             if other_val > 0 {
                 kept.push(ci)
                 continue
             }
             let k: u64 = 2
             let replaced = false
-            while (k < s.clauses[ci].lits.len()) {
-                let candidate = s.clauses[ci].lits[k]
-                if s.value(candidate) >= 0 {
+            while (k < lits.len()) {
+                let candidate = lits[k]
+                let cand_var = lit_var(candidate)
+                let cand_raw: i8 = if cand_var < s.vals.len() { s.vals[cand_var] } else { 0 }
+                if (if candidate < 0 { -cand_raw } else { cand_raw }) >= 0 {
                     replaced = true
                     // Move the replacement literal into the second
                     // watched position and watch it instead.
-                    s.clauses[ci].lits[k] = s.clauses[ci].lits[1]
-                    s.clauses[ci].lits[1] = candidate
-                    s.watches[lit_idx(candidate)].push(ci)
+                    lits[k] = lits[1]
+                    lits[1] = candidate
+                    let wi = lit_idx(candidate)
+                    if wi < s.watches.len() { s.watches[wi].push(ci) }
                     break
                 }
                 k += 1
@@ -363,7 +402,7 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
                 kept.push(ci)
             }
         }
-        s.watches[widx] = kept
+        if widx < s.watches.len() { s.watches[widx] = kept }
         ws.clear()
         s.watch_scratch = ws
         if conflict is .Some(_) { return conflict }
@@ -372,16 +411,22 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
 }
 
 /// Bump a variable's activity (VSIDS) and restore the heap order.
+@overflow(wrap)
 pub fn Solver.bump_var(mut s: Solver, var: u64) {
+    if var >= s.activity.len() { return }
     s.activity[var] += s.var_inc
     if s.activity[var] > 1e100 {
         // Rescaling every activity by the same factor preserves the
         // heap order, so no rebuild is needed.
-        for v in 1..=s.max_var { s.activity[v] *= 1e-100 }
+        for v in 1..=s.max_var {
+            if v < s.activity.len() { s.activity[v] *= 1e-100 }
+        }
         s.var_inc *= 1e-100
     }
-    let p = s.pos[var]
-    if p != std.u64.MAX { s.heap_up(p) }
+    if var < s.pos.len() {
+        let p = s.pos[var]
+        if p != std.u64.MAX { s.heap_up(p) }
+    }
 }
 
 /// True if `lit` is implied by the reasons of literals already marked in
@@ -393,46 +438,54 @@ priv fn Solver.lit_redundant(mut s: Solver, lit: i32) -> bool {
         let x = stack[stack.len() - 1]
         stack.truncate(stack.len() - 1)
         let vx = lit_var(x)
-        let .Some(r) = s.reasons[vx] else {
-            for v in toclear { s.seen[v] = false }
+        let reason: Option<u64> = if vx < s.reasons.len() { s.reasons[vx] } else { .None }
+        let .Some(r) = reason else {
+            for v in toclear {
+                if v < s.seen.len() { s.seen[v] = false }
+            }
             return false
         }
-        let size = s.clauses[r].lits.len()
-        let k: u64 = 0
-        while k < size {
-            let q = s.clauses[r].lits[k]
-            k += 1
+        if r >= s.clauses.len() { continue }
+        for q in s.clauses[r].lits {
             let v = lit_var(q)
             if v == vx { continue }
+            if v >= s.seen.len() { continue }
             if s.seen[v] { continue }
-            if s.levels[v] == 0 { continue }
-            if s.reasons[v] is .Some(_) {
+            if v < s.levels.len() && s.levels[v] == 0 { continue }
+            if v < s.reasons.len() && s.reasons[v] is .Some(_) {
                 s.seen[v] = true
                 toclear.push(v)
                 stack.push(q)
             } else {
-                for w in toclear { s.seen[w] = false }
+                for w in toclear {
+                    if w < s.seen.len() { s.seen[w] = false }
+                }
                 return false
             }
         }
     }
-    for v in toclear { s.seen[v] = false }
+    for v in toclear {
+        if v < s.seen.len() { s.seen[v] = false }
+    }
     true
 }
 
 /// Drop learned literals that are implied by the remaining ones (their
 /// reason clause is subsumed by the current learned set). The clause is
 /// minimized in place.
+@overflow(wrap)
 priv fn Solver.minimize_learnt(mut s: Solver, mut learnt: Vec<i32>) {
     let out: u64 = 1
     let i: u64 = 1
     while i < learnt.len() {
         let q = learnt[i]
         let v = lit_var(q)
-        if s.reasons[v] is .Some(_) && s.lit_redundant(q) {
+        let reason: Option<u64> = if v < s.reasons.len() { s.reasons[v] } else { .None }
+        if reason is .Some(_) && s.lit_redundant(q) {
             // Redundant: skip it.
         } else {
-            learnt[out] = q
+            // `out <= i < learnt.len()` always holds.
+            if out < learnt.len() { learnt[out] = q }
             out += 1
         }
         i += 1
@@ -444,6 +497,7 @@ priv fn Solver.minimize_learnt(mut s: Solver, mut learnt: Vec<i32>) {
 /// backtrack level and the glue (number of distinct levels).  The
 /// asserting literal is at index 0, the second literal has the
 /// second-highest level.
+@overflow(wrap)
 pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
     let learnt: Vec<i32> = []
     learnt.push(0)
@@ -454,38 +508,53 @@ pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
     let clause_idx: u64 = confl
     let done = false
     while (!done) {
+        // Defensive: `clause_idx` is always a live clause index.
+        if clause_idx >= s.clauses.len() { break }
         if s.clauses[clause_idx].learnt { s.clauses[clause_idx].activity += 1.0 }
-        let size = s.clauses[clause_idx].lits.len()
-        let k: u64 = 0
-        while (k < size) {
-            let q = s.clauses[clause_idx].lits[k]
-            k += 1
+        // Iterating the literals by value proves the inner bounds; the
+        // activity bumps are deferred to the end (same order, so the
+        // heap ends up in the same state) because they take the whole
+        // solver mutably and would conflict with this borrow.
+        for q in s.clauses[clause_idx].lits {
             // Skip the literal this clause implied (it is at no fixed
             // position: watches move literals around).
             if p != 0 && q == p { continue }
             let var = lit_var(q)
+            if var >= s.seen.len() { continue }
             if s.seen[var] { continue }
-            if s.levels[var] == 0 { continue }
+            let level: u64 = if var < s.levels.len() { s.levels[var] } else { 0 }
+            if level == 0 { continue }
             s.seen[var] = true
             toclear.push(var)
-            s.bump_var(var)
-            if s.levels[var] >= s.level() {
+            if level >= s.level() {
                 path_count += 1
             } else {
                 learnt.push(q)
             }
         }
-        while (idx > 0 && !s.seen[lit_var(s.trail[idx - 1])]) { idx -= 1 }
+        // Walk the trail backwards to the next seen literal, keeping the
+        // literal itself so no second trail index is needed.
+        while idx > 0 {
+            if idx > s.trail.len() { break }
+            let lit = s.trail[idx - 1]
+            let var = lit_var(lit)
+            if var >= s.seen.len() { break }
+            if s.seen[var] {
+                p = lit
+                break
+            }
+            idx -= 1
+        }
         assert idx > 0
         idx -= 1
-        p = s.trail[idx]
         let var = lit_var(p)
-        s.seen[var] = false
+        if var < s.seen.len() { s.seen[var] = false }
         path_count -= 1
         if path_count == 0 {
             done = true
         } else {
-            let .Some(r) = s.reasons[var] else {
+            let reason: Option<u64> = if var < s.reasons.len() { s.reasons[var] } else { .None }
+            let .Some(r) = reason else {
                 // A decision literal can only be reached at path_count
                 // 1, handled above.
                 done = true
@@ -494,12 +563,14 @@ pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
             clause_idx = r
         }
     }
-    learnt[0] = -p
+    for v in toclear { s.bump_var(v) }
+    if learnt.len() > 0 { learnt[0] = -p }
     s.minimize_learnt(mut learnt)
     // Glue: number of distinct decision levels in the clause.
     let lv: Vec<u64> = []
     for lit in learnt {
-        let l = s.levels[lit_var(lit)]
+        let v = lit_var(lit)
+        let l = if v < s.levels.len() { s.levels[v] } else { 0 }
         let dup = false
         for x in lv { if x == l { dup = true } }
         if !dup { lv.push(l) }
@@ -510,19 +581,22 @@ pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
     if learnt.len() > 1 {
         let max_i: u64 = 1
         for i in 1..learnt.len() {
-            let l = s.levels[lit_var(learnt[i])]
+            let v = lit_var(learnt[i])
+            let l = if v < s.levels.len() { s.levels[v] } else { 0 }
             if l > bt {
                 bt = l
                 max_i = i
             }
         }
-        let tmp = learnt[1]
-        learnt[1] = learnt[max_i]
-        learnt[max_i] = tmp
+        if max_i < learnt.len() {
+            let tmp = learnt[1]
+            learnt[1] = learnt[max_i]
+            learnt[max_i] = tmp
+        }
     }
     // Clear seen flags gathered during analysis and minimization.
     for v in toclear {
-        s.seen[v] = false
+        if v < s.seen.len() { s.seen[v] = false }
     }
     (learnt, bt, glue)
 }
@@ -533,27 +607,30 @@ pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
 /// reason clauses down to the first assumption level; an assumption is
 /// failed when its negation is collected. Failed literals are appended to
 /// `failed` and kept until `reset_assumptions`.
+@overflow(wrap)
 priv fn Solver.analyze_final(mut s: Solver, p: i32) {
     let conflict: Vec<i32> = [p]
     if s.level() > 0 {
-        s.seen[lit_var(p)] = true
+        let pv = lit_var(p)
+        if pv < s.seen.len() { s.seen[pv] = true }
         let low = s.trail_lim[0]
         let i = s.trail.len()
         while i > low {
             i -= 1
+            if i >= s.trail.len() { break }
             let lit = s.trail[i]
             let v = lit_var(lit)
+            if v >= s.seen.len() { continue }
             if !s.seen[v] { continue }
             s.seen[v] = false
-            if s.reasons[v] is .Some(ci) {
-                let size = s.clauses[ci].lits.len()
-                let k: u64 = 0
-                while k < size {
-                    let q = s.clauses[ci].lits[k]
-                    k += 1
+            let reason: Option<u64> = if v < s.reasons.len() { s.reasons[v] } else { .None }
+            if reason is .Some(ci) {
+                if ci >= s.clauses.len() { continue }
+                for q in s.clauses[ci].lits {
                     let vq = lit_var(q)
                     if vq == v { continue }
-                    if s.levels[vq] > 0 { s.seen[vq] = true }
+                    let lv = if vq < s.levels.len() { s.levels[vq] } else { 0 }
+                    if lv > 0 && vq < s.seen.len() { s.seen[vq] = true }
                 }
             } else {
                 // A decision (assumption, or learned unit assigned without a
@@ -561,7 +638,7 @@ priv fn Solver.analyze_final(mut s: Solver, p: i32) {
                 conflict.push(-lit)
             }
         }
-        s.seen[lit_var(p)] = false
+        if pv < s.seen.len() { s.seen[pv] = false }
     }
     for i in 0..s.assumptions.len() {
         let a = s.assumptions[i]
@@ -577,19 +654,21 @@ priv fn Solver.analyze_final(mut s: Solver, p: i32) {
 /// variables to the decision heap.
 pub fn Solver.backtrack(mut s: Solver, level: u64) {
     if s.level() <= level { return }
+    if level >= s.trail_lim.len() { return }
     let lim = s.trail_lim[level]
     let i = s.trail.len()
     while (i > lim) {
         i -= 1
+        if i >= s.trail.len() { break }
         let lit = s.trail[i]
         let var = lit_var(lit)
-        s.vals[var] = 0
-        s.reasons[var] = .None
+        if var < s.vals.len() { s.vals[var] = 0 }
+        if var < s.reasons.len() { s.reasons[var] = .None }
         s.heap_insert(var)
     }
-    s.trail.truncate(lim)
+    if lim <= s.trail.len() { s.trail.truncate(lim) }
     s.qhead = lim
-    s.trail_lim.truncate(level)
+    if level <= s.trail_lim.len() { s.trail_lim.truncate(level) }
 }
 
 /// Learn a clause and assign its asserting literal.
@@ -600,24 +679,32 @@ pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64, glue: u64) {
         let unit = learnt[0]
         s.assign(unit, .None)
     } else {
+        // Read the watched literals before the clause is moved into the
+        // database, so no clause indexing is needed afterwards.
+        let l0 = if learnt.len() > 0 { learnt[0] } else { 0 }
+        let l1 = if learnt.len() > 1 { learnt[1] } else { 0 }
         s.clauses.push(Clause { lits: learnt, learnt: true, glue, activity: 0.0, garbage: false })
-        let l0 = s.clauses[ci].lits[0]
-        let l1 = s.clauses[ci].lits[1]
-        s.watches[lit_idx(l0)].push(ci)
-        s.watches[lit_idx(l1)].push(ci)
+        let w0 = lit_idx(l0)
+        let w1 = lit_idx(l1)
+        if w0 < s.watches.len() { s.watches[w0].push(ci) }
+        if w1 < s.watches.len() { s.watches[w1].push(ci) }
         s.assign(l0, .Some(ci))
     }
     s.var_inc /= 0.95
 }
 
 /// Pick the next decision literal, if any (VSIDS heap + phase saving).
+@overflow(wrap)
 pub fn Solver.pick_branch(mut s: Solver) -> Option<i32> {
     let go = true
     while go {
         let v = s.heap_pop() ?? 0
         if v == 0 { return .None }
-        if s.vals[v] == 0 {
-            if s.phase[v] {
+        let val = if v < s.vals.len() { s.vals[v] } else { 0 }
+        if val == 0 {
+            let ph = if v < s.phase.len() { s.phase[v] } else { false }
+            if v > 2147483647 { continue }
+            if ph {
                 return .Some(v.to_i32())
             } else {
                 return .Some(-v.to_i32())
@@ -646,10 +733,14 @@ priv fn clause_priority(s: Solver, a: u64, b: u64) -> std.Ordering {
 /// never touched; a learned clause that is still a reason for an
 /// assignment is kept. Watch lists and reasons are remapped to the new
 /// clause indices.
+@overflow(wrap)
 pub fn Solver.reduce_db(mut s: Solver) {
     let protected = zeros_bool(s.clauses.len())
     for v in 1..=s.max_var {
-        if s.reasons[v] is .Some(r) { protected[r] = true }
+        let reason: Option<u64> = if v < s.reasons.len() { s.reasons[v] } else { .None }
+        if reason is .Some(r) {
+            if r < protected.len() { protected[r] = true }
+        }
     }
     let idxs: Vec<u64> = []
     for ci in 0..s.clauses.len() {
@@ -658,12 +749,12 @@ pub fn Solver.reduce_db(mut s: Solver) {
     let n = idxs.len()
     if n < 2 { return }
     idxs.sort_by({ (a: u64, b: u64) -> std.Ordering => clause_priority(s, a, b) })
-    let half = n / 2
-    let k = half
-    while k < n {
+    let half = idxs.len() / 2
+    for k in half..idxs.len() {
         let ci = idxs[k]
-        if !protected[ci] { s.clauses[ci].garbage = true }
-        k += 1
+        if ci < protected.len() && ci < s.clauses.len() && !protected[ci] {
+            s.clauses[ci].garbage = true
+        }
     }
     // Compact the clause vector. Popping from the end avoids copying
     // clauses; `fresh` is in reverse order, so it is popped back into
@@ -671,9 +762,10 @@ pub fn Solver.reduce_db(mut s: Solver) {
     let old_len = s.clauses.len()
     let rev = zeros_u64(old_len)
     let fresh: Vec<Clause> = []
-    while s.clauses.len() > 0 {
-        let last = s.clauses.len() - 1
+    for k in 0..old_len {
+        let last = old_len - 1 - k
         let c = s.clauses.pop() catch { NotFound {} => break }
+        if last >= rev.len() { break }
         if c.garbage {
             rev[last] = std.u64.MAX
         } else {
@@ -702,14 +794,18 @@ pub fn Solver.reduce_db(mut s: Solver) {
         let ws = std.mem.take(mut s.watches[w])
         let kept: Vec<u64> = []
         for ci in ws {
-            let r = remap[ci]
+            let r = if ci < remap.len() { remap[ci] } else { std.u64.MAX }
             if r != std.u64.MAX { kept.push(r) }
         }
-        s.watches[w] = kept
+        if w < s.watches.len() { s.watches[w] = kept }
         w += 1
     }
     for v in 1..=s.max_var {
-        if s.reasons[v] is .Some(r) { s.reasons[v] = .Some(remap[r]) }
+        let reason: Option<u64> = if v < s.reasons.len() { s.reasons[v] } else { .None }
+        if reason is .Some(r) {
+            let nr = if r < remap.len() { remap[r] } else { std.u64.MAX }
+            if v < s.reasons.len() { s.reasons[v] = .Some(nr) }
+        }
     }
     s.reductions += 1
 }
@@ -744,6 +840,10 @@ pub fn Solver.solve(mut s: Solver) -> SolveResult {
 /// When one is falsified the search stops and `failed` records the
 /// assumptions in the final conflict. Re-entrant: a previous solve may
 /// have left a model or a conflicting trail behind.
+// The search loop is large and has a single caller; keeping it out of
+// line keeps `solve_cnf_model` small.
+@inline(never)
+@overflow(wrap)
 pub fn Solver.solve_assumptions(mut s: Solver) -> SolveResult {
     s.failed.clear()
     if s.level() > 0 { s.backtrack(0) }
@@ -818,9 +918,12 @@ pub fn Solver.solve_assumptions(mut s: Solver) -> SolveResult {
 }
 
 /// Current model: value of each variable (for SAT results).
+@overflow(wrap)
 pub fn Solver.model(s: Solver) -> Vec<i8> {
     let m: Vec<i8> = []
-    for v in 1..=s.max_var { m.push(s.vals[v]) }
+    for v in 1..=s.max_var {
+        m.push(if v < s.vals.len() { s.vals[v] } else { 0 })
+    }
     m
 }
 

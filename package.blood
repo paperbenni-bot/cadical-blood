@@ -3,4 +3,7 @@ Package {
     version: "0.1.0"
     entry: "cadical_blood.main"
     test_deps: [Dep { name: "verify", source: .Blood }]
+    // Tests observe contract traps in a forked child (std.test.expect_trap);
+    // std.os.Libc alone needs an empty Ffi declaration.
+    ffi: Ffi {}
 }
