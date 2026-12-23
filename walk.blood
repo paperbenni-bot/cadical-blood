@@ -1,0 +1,603 @@
+namespace cadical_blood
+
+// DDFW-style local search over a plain-data snapshot of the clauses.
+//
+// The walker owns no solver state: the clauses, the assignment and the
+// per-clause weights are ordinary values, so several walkers can run on
+// the same snapshot (later: a `race_ok` portfolio) without sharing
+// anything.  The only coupling to the solver is `Solver.walk_snapshot`
+// (reads clauses, root units and saved phases) and `Solver.walk_improve`
+// (installs the found model as phases, nothing else).
+//
+// DDFW (Thornton et al., "A New Local Search Algorithm for SAT") keeps a
+// weight per clause, all starting at `BASE_WEIGHT`.  Each step flips the
+// variable that reduces the total weight of broken clauses the most.  At
+// a local minimum it transfers weight from satisfied clauses to broken
+// ones instead: every broken clause robs its heaviest satisfied
+// same-sign neighbour, so the clauses that are hard to satisfy get
+// heavier and the next steps are steered away from the stuck region.
+
+/// Starting weight of every clause (the DDFW `w_init`).
+priv const BASE_WEIGHT: u64 = 8
+
+/// Percent chance of a sideways (zero-gain) flip at a plateau.
+priv const SIDEWAYS_PERCENT: u64 = 15
+
+/// Percent chance of a random flip instead of a reweighting round.
+priv const NOISE_PERCENT: u64 = 2
+
+/// Deterministic xorshift64 PRNG (its state is never 0).
+@derive(Copy)
+pub struct XorShift64 {
+    pub state: u64
+}
+
+/// Create a generator; seed 0 is replaced by the golden-ratio constant.
+pub fn XorShift64.new(seed: u64) -> XorShift64 {
+    XorShift64 { state: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed } }
+}
+
+/// Next 64-bit output (xorshift64 with shifts 13, 7, 17).
+pub fn XorShift64.next(mut r: XorShift64) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+/// Uniform-ish value in `0..n` (`n == 0` gives 0).
+pub fn XorShift64.below(mut r: XorShift64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    r.next() % n
+}
+
+/// One DDFW walker over a clause snapshot.
+pub struct Walker {
+    /// The clauses as signed literals (variables are 1-based).
+    pub clauses: Vec<Vec<i32>>
+    /// Number of variables; the assignment is indexed 1..=max_var.
+    pub max_var: u64
+    /// Per-clause weight, starting at `BASE_WEIGHT`.
+    pub weights: Vec<u64>
+    /// The 0/1 assignment per variable (`assignment[v]` is variable v;
+    /// slot 0 is unused).
+    pub assignment: Vec<bool>
+    /// Number of true literals in each clause.
+    pub true_count: Vec<u64>
+    /// Indices of the currently unsatisfied clauses.
+    pub broken: Vec<u64>
+    /// Position of a clause in `broken`, or std.u64.MAX when satisfied.
+    pub broken_pos: Vec<u64>
+    /// Clause indices containing each variable (used by flips).
+    pub occurs: Vec<Vec<u64>>
+    /// Clause indices containing each unsigned literal `lit_idx(lit)`
+    /// (used to find same-sign neighbours when transferring weights).
+    pub lit_occurs: Vec<Vec<u64>>
+    /// Seeded PRNG driving every choice.
+    pub random: XorShift64
+    /// Flips performed so far.
+    pub flips: u64
+}
+
+/// Push `ci` unless it is already the last entry (clauses are visited in
+/// increasing order, so duplicates of one clause are adjacent).
+priv fn push_once(mut list: Vec<u64>, ci: u64) {
+    if !list.is_empty() && list[list.len() - 1] == ci { return }
+    list.push(ci)
+}
+
+/// Is `lit` true under `assignment`?
+priv fn lit_true(assignment: Vec<bool>, lit: i32) -> bool {
+    let var = lit_var(lit)
+    if var >= assignment.len() { return false }
+    if lit > 0 { assignment[var] } else { !assignment[var] }
+}
+
+/// Create a walker over `clauses` with a seeded random initial assignment.
+pub fn Walker.new(clauses: Vec<Vec<i32>>, max_var: u64, seed: u64) -> Walker {
+    Walker.new_from(clauses, max_var, seed, [])
+}
+
+/// Create a walker, overriding the random initial assignment with `init`
+/// where it has entries (indexed by variable, slot 0 unused).
+@overflow(wrap)
+pub fn Walker.new_from(clauses: Vec<Vec<i32>>, max_var: u64, seed: u64, init: Vec<bool>) -> Walker {
+    let random = XorShift64.new(seed)
+    let n = max_var + 1
+    let assignment: Vec<bool> = []
+    for _ in 0..n { assignment.push(false) }
+    for v in 1..=max_var {
+        assignment[v] = random.below(2) == 1
+    }
+    for v in 1..=max_var {
+        if v < init.len() { assignment[v] = init[v] }
+    }
+    // The snapshot is a copy: the walker never aliases the caller's clauses.
+    let snapshot = clauses.clone()
+    let occurs: Vec<Vec<u64>> = []
+    let lit_occurs: Vec<Vec<u64>> = []
+    for _ in 0..n { occurs.push([]) }
+    for _ in 0..2 * n + 2 { lit_occurs.push([]) }
+    let weights: Vec<u64> = []
+    let true_count: Vec<u64> = []
+    let broken_pos: Vec<u64> = []
+    for ci in 0..snapshot.len() {
+        weights.push(BASE_WEIGHT)
+        broken_pos.push(std.u64.MAX)
+        let count: u64 = 0
+        for lit in snapshot[ci] {
+            if lit_true(assignment, lit) { count += 1 }
+        }
+        true_count.push(count)
+        for lit in snapshot[ci] {
+            let v = lit_var(lit)
+            if v <= max_var { push_once(mut occurs[v], ci) }
+            let idx = lit_idx(lit)
+            if idx < lit_occurs.len() { push_once(mut lit_occurs[idx], ci) }
+        }
+    }
+    let broken: Vec<u64> = []
+    for ci in 0..snapshot.len() {
+        if true_count[ci] == 0 {
+            broken_pos[ci] = broken.len()
+            broken.push(ci)
+        }
+    }
+    Walker {
+        clauses: snapshot
+        max_var
+        weights
+        assignment
+        true_count
+        broken
+        broken_pos
+        occurs
+        lit_occurs
+        random
+        flips: 0
+    }
+}
+
+/// Append clause `ci` to the broken list.
+priv fn Walker.mark_broken(mut w: Walker, ci: u64) {
+    if ci >= w.broken_pos.len() { return }
+    if w.broken_pos[ci] != std.u64.MAX { return }
+    w.broken_pos[ci] = w.broken.len()
+    w.broken.push(ci)
+}
+
+/// Remove clause `ci` from the broken list (swap with the last entry).
+priv fn Walker.unmark_broken(mut w: Walker, ci: u64) {
+    if ci >= w.broken_pos.len() { return }
+    let pos = w.broken_pos[ci]
+    if pos == std.u64.MAX { return }
+    if w.broken.is_empty() { w.broken_pos[ci] = std.u64.MAX; return }
+    let last_idx = w.broken.len() - 1
+    if pos > last_idx { w.broken_pos[ci] = std.u64.MAX; return }
+    let last = w.broken[last_idx]
+    w.broken[pos] = last
+    w.broken_pos[last] = pos
+    w.broken.truncate(last_idx)
+    w.broken_pos[ci] = std.u64.MAX
+}
+
+/// Change in the number of true literals of clause `ci` when `v` flips.
+@overflow(wrap)
+priv fn Walker.lit_delta(w: Walker, ci: u64, v: u64) -> i64 {
+    if ci >= w.clauses.len() || v >= w.assignment.len() { return 0 }
+    let old = w.assignment[v]
+    let new = !old
+    let d: i64 = 0
+    for lit in w.clauses[ci] {
+        if lit_var(lit) != v { continue }
+        let was = if lit > 0 { old } else { !old }
+        let now = if lit > 0 { new } else { !new }
+        if now && !was { d += 1 }
+        if was && !now { d -= 1 }
+    }
+    d
+}
+
+/// Net change of the total broken weight when `v` flips: the weight of
+/// clauses it would break minus the weight of broken clauses it fixes.
+@overflow(wrap)
+priv fn Walker.net_delta(w: Walker, v: u64) -> i64 {
+    if v >= w.occurs.len() { return 0 }
+    let total: i64 = 0
+    for ci in w.occurs[v] {
+        if ci >= w.clauses.len() { continue }
+        let before = w.true_count[ci]
+        let d = w.lit_delta(ci, v)
+        let after = before.to_i64() + d
+        let wt = w.weights[ci].to_i64()
+        if after <= 0 && before > 0 { total += wt }
+        if before == 0 && after > 0 { total -= wt }
+    }
+    total
+}
+
+/// Heaviest satisfied clause sharing a literal (same sign) with `cj`.
+priv fn Walker.max_sat_neighbor(w: Walker, cj: u64) -> u64 {
+    if cj >= w.clauses.len() { return std.u64.MAX }
+    let best: u64 = std.u64.MAX
+    let best_weight: u64 = 0
+    for lit in w.clauses[cj] {
+        let idx = lit_idx(lit)
+        if idx >= w.lit_occurs.len() { continue }
+        for ci in w.lit_occurs[idx] {
+            if ci == cj || ci >= w.clauses.len() { continue }
+            if w.true_count[ci] == 0 { continue }
+            let wt = w.weights[ci]
+            if best == std.u64.MAX || wt > best_weight {
+                best = ci
+                best_weight = wt
+            }
+        }
+    }
+    best
+}
+
+/// DDFW reweighting: every broken clause robs its heaviest satisfied
+/// same-sign neighbour (2 units when the donor is above `BASE_WEIGHT`,
+/// 1 otherwise).  Only weights change, so the broken set is untouched.
+@overflow(wrap)
+priv fn Walker.transfer_weights(mut w: Walker) {
+    let broken_len = w.broken.len()
+    for bi in 0..broken_len {
+        let cj = w.broken[bi]
+        if cj >= w.clauses.len() { continue }
+        let donor = w.max_sat_neighbor(cj)
+        if donor == std.u64.MAX || donor >= w.weights.len() { continue }
+        let donor_weight = w.weights[donor]
+        if donor_weight == 0 { continue }
+        let wanted: u64 = if donor_weight == BASE_WEIGHT { donor_weight } else { 2 }
+        let amount: u64 = if wanted < donor_weight { wanted } else { donor_weight }
+        w.weights[donor] -= amount
+        w.weights[cj] += amount
+    }
+}
+
+/// Flip variable `v`, updating true counts, the broken list and weights.
+@overflow(wrap)
+pub fn Walker.flip(mut w: Walker, v: u64) {
+    if v == 0 || v >= w.assignment.len() { return }
+    if v >= w.occurs.len() { return }
+    let occ = std.mem.take(mut w.occurs[v])
+    for ci in occ {
+        if ci >= w.clauses.len() { continue }
+        let before = w.true_count[ci]
+        let d = w.lit_delta(ci, v)
+        let after: u64 = if d >= 0 {
+            before + d.to_u64()
+        } else {
+            let loss = (-d).to_u64()
+            if loss > before { 0 } else { before - loss }
+        }
+        w.true_count[ci] = after
+        if before == 0 && after > 0 {
+            w.unmark_broken(ci)
+        } else if before > 0 && after == 0 {
+            w.mark_broken(ci)
+        }
+    }
+    w.occurs[v] = occ
+    w.assignment[v] = !w.assignment[v]
+}
+
+/// One DDFW move: steepest descent on the broken weight, a sideways
+/// jump at a plateau, or a reweighting round at a local minimum.
+/// Returns true when the assignment already satisfies every clause.
+@overflow(wrap)
+pub fn Walker.step(mut w: Walker) -> bool {
+    if w.broken.is_empty() { return true }
+
+    // Every variable occurring in a broken clause is a candidate.
+    let vars: Vec<u64> = []
+    for ci in w.broken {
+        if ci >= w.clauses.len() { continue }
+        for lit in w.clauses[ci] {
+            let v = lit_var(lit)
+            if v == 0 || v > w.max_var { continue }
+            if !vars.contains(v) { vars.push(v) }
+        }
+    }
+    if vars.is_empty() { return false }
+
+    let best_vars: Vec<u64> = []
+    let best_net: i64 = 0
+    let first = true
+    let zero_vars: Vec<u64> = []
+    for vi in 0..vars.len() {
+        let v = vars[vi]
+        let net = w.net_delta(v)
+        if net == 0 { zero_vars.push(v) }
+        if first || net < best_net {
+            best_net = net
+            best_vars.clear()
+            best_vars.push(v)
+            first = false
+        } else if net == best_net {
+            best_vars.push(v)
+        }
+    }
+    let best_v: u64 = if best_vars.len() > 0 { best_vars[w.random.below(best_vars.len())] } else { 0 }
+
+    if best_v != 0 && best_net < 0 {
+        w.flip(best_v)
+        w.flips += 1
+    } else if zero_vars.len() > 0 && w.random.below(100) < SIDEWAYS_PERCENT {
+        // Sideways jump: a flip that keeps the broken weight unchanged.
+        let pick = w.random.below(zero_vars.len())
+        if pick < zero_vars.len() {
+            w.flip(zero_vars[pick])
+            w.flips += 1
+        }
+    } else if w.random.below(100) < NOISE_PERCENT {
+        // Noise: a random flip out of the local minimum.
+        let pick = w.random.below(vars.len())
+        if pick < vars.len() {
+            w.flip(vars[pick])
+            w.flips += 1
+        }
+    } else {
+        w.transfer_weights()
+    }
+    w.broken.is_empty()
+}
+
+/// The assignment as a model: 1/0 for variables 1..=max_var.
+pub fn Walker.model(w: Walker) -> Vec<i8> {
+    let m: Vec<i8> = []
+    for v in 1..=w.max_var {
+        m.push(if v < w.assignment.len() && w.assignment[v] { 1 } else { 0 })
+    }
+    m
+}
+
+/// True when every clause is satisfied.
+pub fn Walker.satisfied(w: Walker) -> bool { w.broken.is_empty() }
+
+/// Total weight of the currently broken clauses.
+@overflow(wrap)
+pub fn Walker.broken_weight(w: Walker) -> u64 {
+    let total: u64 = 0
+    for ci in w.broken {
+        if ci < w.weights.len() { total += w.weights[ci] }
+    }
+    total
+}
+
+/// Steps without a new best (fewest broken clauses) before `run`
+/// restarts from a fresh random assignment.
+priv const RESTART_AFTER: u64 = 5000
+
+/// Throw the current walk away: fresh random assignment, weights back to
+/// `BASE_WEIGHT`, and the true counts and broken list rebuilt from them.
+@overflow(wrap)
+pub fn Walker.restart(mut w: Walker) {
+    for v in 1..=w.max_var {
+        if v < w.assignment.len() { w.assignment[v] = w.random.below(2) == 1 }
+    }
+    for weight in mut w.weights { weight = BASE_WEIGHT }
+    w.broken.clear()
+    for pos in mut w.broken_pos { pos = std.u64.MAX }
+    for ci in 0..w.clauses.len() {
+        let count: u64 = 0
+        for lit in w.clauses[ci] {
+            if lit_true(w.assignment, lit) { count += 1 }
+        }
+        w.true_count[ci] = count
+        if count == 0 {
+            w.broken_pos[ci] = w.broken.len()
+            w.broken.push(ci)
+        }
+    }
+}
+
+/// Run up to `max_flips` moves and return the first model found, or
+/// .None when the budget runs out first.  Restarts from a fresh random
+/// assignment when the best broken count stalls (the weights are reset).
+pub fn Walker.run(mut w: Walker, max_flips: u64) -> Option<Vec<i8>> {
+    let steps: u64 = 0
+    let best = w.broken.len()
+    let stall: u64 = 0
+    while steps < max_flips {
+        if w.step() { return .Some(w.model()) }
+        steps += 1
+        if w.broken.len() < best {
+            best = w.broken.len()
+            stall = 0
+        } else {
+            stall += 1
+            if stall >= RESTART_AFTER {
+                w.restart()
+                best = w.broken.len()
+                stall = 0
+            }
+        }
+    }
+    if w.broken.is_empty() { .Some(w.model()) } else { .None }
+}
+
+// --- Solver integration (phase-only, never touches trail or clauses) ----
+
+/// Snapshot `s` into a walker: non-garbage clauses, root-level units and
+/// the saved phases (variables outside the clauses start random).
+pub fn Solver.walk_snapshot(s: Solver, seed: u64) -> Walker {
+    let clauses: Vec<Vec<i32>> = []
+    for ci in 0..s.clauses.len() {
+        if s.clauses[ci].garbage { continue }
+        let copy: Vec<i32> = []
+        for lit in s.clauses[ci].lits { copy.push(lit) }
+        if !copy.is_empty() { clauses.push(copy) }
+    }
+    // Unit clauses are assigned at the root instead of being stored, so
+    // put them back or the walker could "satisfy" a weakened formula.
+    for v in 1..=s.max_var {
+        if v >= s.vals.len() || v >= s.levels.len() { continue }
+        if s.levels[v] != 0 { continue }
+        if v > 2147483647 { continue }
+        let val = s.vals[v]
+        if val == 0 { continue }
+        let unit: Vec<i32> = [if val > 0 { v.to_i32() } else { -v.to_i32() }]
+        clauses.push(unit)
+    }
+    let init: Vec<bool> = []
+    for v in 0..=s.max_var {
+        init.push(if v < s.phase.len() { s.phase[v] } else { false })
+    }
+    Walker.new_from(clauses, s.max_var, seed, init)
+}
+
+/// Run a DDFW walk from the solver's current phases and, on success,
+/// install the model as saved phases.  The clauses and trail are left
+/// untouched, so the solver can keep its state (e.g. an Unknown result).
+pub fn Solver.walk_improve_seeded(mut s: Solver, max_flips: u64, seed: u64) -> Option<Vec<i8>> {
+    let walker = s.walk_snapshot(seed)
+    let result = walker.run(max_flips)
+    let .Some(model) = result else { return .None }
+    for v in 1..=s.max_var {
+        if v < s.phase.len() && v <= model.len() {
+            s.phase[v] = model[v - 1] > 0
+        }
+    }
+    .Some(model)
+}
+
+/// `walk_improve_seeded` with a seed derived from the solver size.
+pub fn Solver.walk_improve(mut s: Solver, max_flips: u64) -> Option<Vec<i8>> {
+    let seed = s.max_var
+    s.walk_improve_seeded(max_flips, seed)
+}
+
+// --- Tests --------------------------------------------------------------
+
+/// Test helper: a planted satisfiable random 3-SAT instance.
+priv fn planted_3sat(n: u64, m: u64, seed: u64) -> Vec<Vec<i32>> {
+    let rng = XorShift64.new(seed)
+    let planted: Vec<bool> = []
+    for _ in 0..n { planted.push(rng.below(2) == 1) }
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let vars: Vec<u64> = []
+        while vars.len() < 3 {
+            let v = rng.below(n) + 1
+            if !vars.contains(v) { vars.push(v) }
+        }
+        let clause: Vec<i32> = []
+        let any_true = false
+        for v in vars {
+            let positive = rng.below(2) == 1
+            let lit: i32 = if positive { v.to_i32() } else { -v.to_i32() }
+            let truth = if positive { planted[v - 1] } else { !planted[v - 1] }
+            if truth { any_true = true }
+            clause.push(lit)
+        }
+        // The planted assignment must satisfy every clause.
+        if !any_true && clause.len() > 0 { clause[0] = -clause[0] }
+        clauses.push(clause)
+    }
+    clauses
+}
+
+/// Test helper: does `model` satisfy `clauses`?
+priv fn model_satisfies_all(clauses: Vec<Vec<i32>>, model: Vec<i8>) -> bool {
+    for clause in clauses {
+        let sat = false
+        for lit in clause {
+            let v = lit_var(lit)
+            if v >= 1 && v <= model.len() {
+                if (lit > 0) == (model[v - 1] > 0) { sat = true }
+            }
+        }
+        if !sat { return false }
+    }
+    true
+}
+
+test "walk finds a planted 3-SAT model" {
+    let n: u64 = 30
+    let clauses = planted_3sat(n, 120, 1234)
+    let walker = Walker.new(clauses, n, 42)
+    let result = walker.run(50000)
+    assert result is .Some(_)
+    let .Some(model) = result else { return }
+    assert model_satisfies_all(clauses, model)
+    assert walker.satisfied()
+    assert walker.flips < 50000
+}
+
+test "walk gives up on pigeonhole 3 into 2" {
+    // 3 pigeons, 2 holes: every pigeon in some hole, at most one hole per
+    // pigeon, and no hole shared by two pigeons.
+    let clauses: Vec<Vec<i32>> = []
+    for i in 0..3 {
+        let a: i32 = (i * 2 + 1).to_i32()
+        let b: i32 = (i * 2 + 2).to_i32()
+        clauses.push([a, b])
+        clauses.push([-a, -b])
+    }
+    for h in 0..2 {
+        for i1 in 0..3 {
+            for i2 in i1 + 1..3 {
+                let x: i32 = (i1 * 2 + h + 1).to_i32()
+                let y: i32 = (i2 * 2 + h + 1).to_i32()
+                clauses.push([-x, -y])
+            }
+        }
+    }
+    let walker = Walker.new(clauses, 6, 7)
+    assert walker.run(2000) is .None
+}
+
+test "DDFW weight transfer moves weight to the broken clause" {
+    // a = b = false, c = true.  (a or b) is broken; (not a) and (not b)
+    // are satisfied but would break on a flip, so no flip reduces the
+    // broken weight and a reweighting round must happen.
+    let clauses: Vec<Vec<i32>> = [[1, 2], [-1], [-2], [1, 3], [2, 3]]
+    let init: Vec<bool> = [false, false, false, true]
+    let walker = Walker.new_from(clauses, 3, 3, init)
+    assert walker.broken.len() == 1
+    assert walker.broken[0] == 0
+    // A light broken clause guarantees that every candidate flip raises
+    // the broken weight (breaks 8, gains only 1).
+    walker.weights[0] = 1
+    walker.step()
+    // The broken clause robbed its heaviest satisfied same-sign
+    // neighbour (clause 3, sharing literal 1): it donated its whole
+    // base weight, and no flip happened.
+    assert walker.weights[0] == 9
+    assert walker.weights[3] == 0
+    assert walker.weights[4] == 8
+    assert walker.flips == 0
+}
+
+test "walk is deterministic for a seed" {
+    let clauses = planted_3sat(15, 60, 5)
+    let a = Walker.new(clauses, 15, 77)
+    let b = Walker.new(clauses, 15, 77)
+    let ra = a.run(10000)
+    let rb = b.run(10000)
+    assert ra == rb
+    assert a.flips == b.flips
+}
+
+test "solver walk_improve installs the model as phases" {
+    let s = Solver.new(20)
+    let clauses = planted_3sat(20, 80, 99)
+    for clause in clauses { s.add_clause(clause) }
+    let n_clauses = s.clauses.len()
+    let n_trail = s.trail.len()
+    let result = s.walk_improve(50000)
+    assert result is .Some(_)
+    let .Some(model) = result else { return }
+    assert model_satisfies_all(clauses, model)
+    for v in 1..=20 {
+        assert s.phase[v] == (model[v - 1] > 0)
+    }
+    // Phase-only: the clause database and trail are untouched.
+    assert s.clauses.len() == n_clauses
+    assert s.trail.len() == n_trail
+}
