@@ -27,6 +27,7 @@ Geomean **~0.71x** of C++ (Blood faster overall). The one sustained loss is
 | Same with cap `max_var/20`, every 20k conflicts | phpseq12 112 s |
 | Growing the reduction interval (`2000 + 500*reductions`) | phpseq12 27 -> 49 s (php10_9 5.0 -> 4.1 s) |
 | Elimination-only during search with CaDiCaL-style growing bound (2, 4, 8, ...) every 10k conflicts | identical conflict counts on add1024/phpseq12 (the bound never reaches anything that matters) plus per-round overhead: add1024 11.0 -> 11.5 s, prime4294967297 3.71 -> 3.90 s |
+| Integrated adaptive inprocessing (probe+vivify+eliminate sharing a tick-based effort budget, adaptive interval and elim bound) | product of time ratios 1.39: phpseq12 30.9 -> 24.4 s, prime4294967297 3.6 -> 3.0 s, add1024 11.0 -> 10.6 s, but php10_9 4.0 -> 8.5 s; reverted |
 | Narrow Clause header (glue `u64`→`u32`, activity `f64`→`f32`: 56→48 B) | RSS −5% but time neutral (product of ratios 0.98-1.04, above the 0.95 keep bar), reverted. A flat literal arena is blocked: `preprocess`, `vivify`, `walk` and `verify` index `s.clauses` fields directly |
 | VMTF queue for focused-mode decisions (CaDiCaL `queue.cpp`) | add1024 6.4 -> 10.1 s, php10_9 4.1 -> 29.2 s, prime4294967297 3.7 -> 10.3 s; product of time ratios ~35, reverted |
 | Used-based tier clause management (CaDiCaL `tier.cpp`/`reduce.cpp`: histogram-derived tier1/tier2, used-conditioned keep) | phpseq12 31.5 -> 25.0 s (713k -> 371k conflicts) but add1024 6.7 -> 8.9 s and php10_9 4.2 -> 7.0 s (bigger kept database); product of time ratios 1.61, reverted |
