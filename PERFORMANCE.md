@@ -1,0 +1,39 @@
+# Performance notes
+
+Measured on this machine against upstream CaDiCaL 3.1.0 (the C++ oracle),
+sequential runs, min of 2-3 attempts. Ratios are `Blood / C++` wall time
+(`< 1` = Blood faster).
+
+## Current state (shared 8-instance subset)
+
+Geomean **~0.71x** of C++ (Blood faster overall). The one sustained loss is
+`prime4294967297` at ~1.39x.
+
+## Policies that measured best (kept)
+
+| Change | Evidence |
+|---|---|
+| Preprocessing on by default; 2 elimination rounds; literal-growth guard 200% | subset geomean 1.49x (off) -> 0.86-0.91x |
+| Rarest-literal subsumption scan + marked subset test | mult96 14.1 s -> 7.5 s, mult128 37 -> 18.4 s |
+| Blocking literals + local clause slice in propagation | propagate instructions -23% (callgrind), php10_9 -21% |
+| Keep low-glue clauses during reduction (glue <= 4) | add1024 36.5 s -> 11.0 s (209k -> 33k conflicts); subset unchanged; thresholds 2/4/6 equivalent |
+
+## Measured and rejected (do not retry without new evidence)
+
+| Experiment | Result |
+|---|---|
+| Inprocessing during search: bounded 1-round elimination, cap `max_var/10`, every 10k conflicts | phpseq12 27 s -> 55 s, prime4294967297 +16% (php10_9 5.0 -> 3.9 s) |
+| Same with cap `max_var/20`, every 20k conflicts | phpseq12 112 s |
+| Growing the reduction interval (`2000 + 500*reductions`) | phpseq12 27 -> 49 s (php10_9 5.0 -> 4.1 s) |
+| Disabling clause reduction entirely | add1024 conflicts 209k -> 35k but php10_9 5.0 -> 17.5 s, phpseq12 timeout |
+| Variable cap / elimination bound growth / occurrence bound 20-50 | all worse on the prime family |
+
+## Remaining gaps (structured encodings)
+
+`phpseq11/12`, `add1024/2048`, `mult64/96/128` are still 5-77x slower than
+C++ at equal verdicts. Conflict counts show the cause is search quality
+(add1024: 33k conflicts now vs 8.5k in C++; phpseq12: ~690k vs 31k), not
+propagation cost. C++ closes this with its full inprocessing-during-search
+stack (probing, vivification, elimination with adaptive limits); the naive
+and bounded variants tried here were measured harmful, so closing the gap
+would need a much more faithful reimplementation of that architecture.
