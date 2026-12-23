@@ -32,6 +32,21 @@ Geomean **~0.71x** of C++ (Blood faster overall). The one sustained loss is
 | Disabling clause reduction entirely | add1024 conflicts 209k -> 35k but php10_9 5.0 -> 17.5 s, phpseq12 timeout |
 | Variable cap / elimination bound growth / occurrence bound 20-50 | all worse on the prime family |
 
+## Where the benchmark time goes
+
+Share of total C++ runtime by instance size (one-shot runs):
+
+| Tier | <10 ms | 10-100 ms | 0.1-1 s | 1-10 s | >10 s |
+|---|---:|---:|---:|---:|---:|
+| 202-instance set | 0.4% | 0.6% | 2.2% | 11.7% | 85.2% |
+| SATLIB (530) | 0.1% | 0.1% | 3.3% | 34.4% | 62.0% |
+
+Aggregate time is dominated by large instances, so that is where optimization
+effort goes. Small-instance speed still matters for library/incremental use
+(many calls per second inside SMT solvers, model checkers, config solvers),
+which our one-shot benchmarks do not model; a many-calls benchmark would be
+needed to justify optimizing there.
+
 ## Remaining gaps (structured encodings)
 
 `phpseq11/12`, `add1024/2048`, `mult64/96/128` are still 5-77x slower than
