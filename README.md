@@ -41,11 +41,10 @@ memory-safe Blood code (no raw pointers, no `unsafe`).
 
 On 8 shared instances (sequential, min of up to 3 attempts, 60 s
 timeout) the geomean wall-time ratio versus upstream CaDiCaL 3.1.0 is
-**0.916 for the Rust rewrite** and **1.564 for this Blood solver**
-(parity on short/easy instances, 1.6-4.5x slower as search difficulty
-grows, since inprocessing during search is not implemented yet).
-Details and the shared chart:
-<https://paperbenni-bot.github.io/cadical>.
+**0.982 for the Rust rewrite** and **0.73 for this Blood solver**
+(faster than upstream on geomean; the one sustained loss left is the
+prime4294967297 factoring instance at ~1.4x). Details and the shared
+chart: <https://paperbenni-bot.github.io/cadical>.
 
 ## Build and test
 
