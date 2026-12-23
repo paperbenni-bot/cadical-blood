@@ -6,4 +6,5 @@ Package {
     // Tests observe contract traps in a forked child (std.test.expect_trap);
     // std.os.Libc alone needs an empty Ffi declaration.
     ffi: Ffi {}
+    toolchain: "0.0.20"
 }
