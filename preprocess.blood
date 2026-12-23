@@ -1,0 +1,545 @@
+namespace cadical_blood
+
+// SAT preprocessing over the solver's public state. Nothing here is wired
+// into `solve`: the entry points are ordinary public methods that a caller
+// (or a test) invokes explicitly:
+//
+//   s.preprocess()   // subsumption + bounded variable elimination + units
+//   s.subsume()      // forward subsumption only
+//   s.eliminate()    // bounded variable elimination only
+//
+// Both passes mark clauses `garbage` and then compact the clause database,
+// remapping the watch lists and the reasons exactly like `Solver.reduce_db`
+// does. `Clause` and `Solver`'s fields are public, so no solver change is
+// needed.
+
+/// Counters from one preprocessing pass.
+@derive(Copy)
+pub struct PreprocessStats {
+    /// Clauses removed by subsumption.
+    pub subsumed: u64
+    /// Variables eliminated by bounded variable elimination.
+    pub eliminated: u64
+    /// Net clauses removed (dropped minus resolvents added).
+    pub removed: u64
+}
+
+// ---------------------------------------------------------------------------
+// Local helpers (public state only)
+// ---------------------------------------------------------------------------
+
+/// `n` empty index lists, used for occurrence lists.
+priv fn pp_empty_lists(n: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..n { out.push([]) }
+    out
+}
+
+/// Occurrence lists over the live (non-garbage) clauses, indexed by `lit_idx`.
+priv fn pp_occurrences(s: Solver) -> Vec<Vec<u64>> {
+    let occs = pp_empty_lists(s.watches.len())
+    for ci in 0..s.clauses.len() {
+        if s.clauses[ci].garbage || s.clauses[ci].lits.is_empty() { continue }
+        for lit in s.clauses[ci].lits {
+            occs[lit_idx(lit)].push(ci)
+        }
+    }
+    occs
+}
+
+/// Membership test for small literal lists.
+priv fn pp_contains(lits: Vec<i32>, lit: i32) -> bool {
+    for q in lits {
+        if q == lit { return true }
+    }
+    false
+}
+
+/// Push `lit` unless it is already present.
+priv fn pp_push_unique(mut lits: Vec<i32>, lit: i32) {
+    if !pp_contains(lits, lit) { lits.push(lit) }
+}
+
+/// True when every literal of `a` also occurs in `b`.
+priv fn pp_subset(a: Vec<i32>, b: Vec<i32>) -> bool {
+    for lit in a {
+        if !pp_contains(b, lit) { return false }
+    }
+    true
+}
+
+/// Clauses that are the reason of a current assignment: dropping one would
+/// leave a dangling entry in `reasons`.
+priv fn pp_reason_marks(s: Solver) -> Vec<bool> {
+    let marked: Vec<bool> = []
+    for _ in 0..s.clauses.len() { marked.push(false) }
+    for v in 1..=s.max_var {
+        if s.reasons[v] is .Some(r) {
+            if r < marked.len() { marked[r] = true }
+        }
+    }
+    marked
+}
+
+/// Live clauses as plain literal lists (tests and brute-force oracles).
+priv fn pp_live_clauses(s: Solver) -> Vec<Vec<i32>> {
+    let out: Vec<Vec<i32>> = []
+    for ci in 0..s.clauses.len() {
+        if !s.clauses[ci].garbage { out.push(s.clauses[ci].lits.clone()) }
+    }
+    out
+}
+
+/// Drop every clause marked `garbage` and remap the watch lists and the
+// reasons to the compacted clause indices. This is the same compaction
+// `Solver.reduce_db` performs, reimplemented over the public fields.
+// Returns the number of clauses removed.
+pub fn Solver.pp_compact_clauses(mut s: Solver) -> u64 {
+    let old_len = s.clauses.len()
+    // Pop the clauses from the back (a moved-out `Clause` needs no clone),
+    // recording each survivor's position in `fresh`.
+    let rev: Vec<u64> = []
+    for _ in 0..old_len { rev.push(std.u64.MAX) }
+    let fresh: Vec<Clause> = []
+    while s.clauses.len() > 0 {
+        let last = s.clauses.len() - 1
+        let c = s.clauses.pop() catch { NotFound {} => break }
+        if c.garbage {
+            rev[last] = std.u64.MAX
+        } else {
+            rev[last] = fresh.len()
+            fresh.push(c)
+        }
+    }
+    let total = fresh.len()
+    // `fresh` is reversed, so a survivor at reverse position `rev[old]`
+    // ends up at `total - 1 - rev[old]` in the final order.
+    let remap: Vec<u64> = []
+    for old in 0..old_len {
+        if rev[old] == std.u64.MAX {
+            remap.push(std.u64.MAX)
+        } else {
+            remap.push(total - 1 - rev[old])
+        }
+    }
+    let ordered: Vec<Clause> = []
+    while fresh.len() > 0 {
+        let c = fresh.pop() catch { NotFound {} => break }
+        ordered.push(c)
+    }
+    s.clauses = ordered
+    let w: u64 = 0
+    while w < s.watches.len() {
+        let ws = std.mem.take(mut s.watches[w])
+        let kept: Vec<u64> = []
+        for ci in ws {
+            let r = remap[ci]
+            if r != std.u64.MAX { kept.push(r) }
+        }
+        s.watches[w] = kept
+        w += 1
+    }
+    for v in 1..=s.max_var {
+        if s.reasons[v] is .Some(r) {
+            if remap[r] != std.u64.MAX {
+                s.reasons[v] = .Some(remap[r])
+            } else {
+                s.reasons[v] = .None
+            }
+        }
+    }
+    let removed = old_len - total
+    if removed > 0 { s.reductions += 1 }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Subsumption
+// ---------------------------------------------------------------------------
+
+/// Forward subsumption: for every pair of live clauses `A`, `B` where `A`'s
+/// literal set is a subset of `B`'s, drop `B`. An original clause is only
+/// dropped in favour of another original (a learned clause can disappear
+/// again in `reduce_db`, which would lose the only copy), and a clause that
+/// is a reason of a current assignment is kept. Returns the number of
+/// clauses removed.
+pub fn Solver.subsume(mut s: Solver) -> u64 {
+    let occs = pp_occurrences(s)
+    let protected = pp_reason_marks(s)
+    let removed: Vec<bool> = []
+    for _ in 0..s.clauses.len() { removed.push(false) }
+    for a in 0..s.clauses.len() {
+        if s.clauses[a].garbage || removed[a] { continue }
+        if s.clauses[a].lits.is_empty() {
+            s.inconsistent = true
+            continue
+        }
+        let a_lits = s.clauses[a].lits
+        let a_len = a_lits.len()
+        for lit in a_lits {
+            for b in occs[lit_idx(lit)] {
+                if b == a || removed[b] || s.clauses[b].garbage { continue }
+                if protected[b] { continue }
+                let b_len = s.clauses[b].lits.len()
+                if b_len < a_len { continue }
+                // Equal sets: keep the lower index only, so a pair is never
+                // removed in both directions.
+                if b_len == a_len && b < a { continue }
+                if !s.clauses[b].learnt && s.clauses[a].learnt { continue }
+                if pp_subset(a_lits, s.clauses[b].lits) { removed[b] = true }
+            }
+        }
+    }
+    let count: u64 = 0
+    for ci in 0..removed.len() {
+        if removed[ci] {
+            s.clauses[ci].garbage = true
+            count += 1
+        }
+    }
+    if count > 0 { let _ = s.pp_compact_clauses() }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Bounded variable elimination
+// ---------------------------------------------------------------------------
+
+/// Bounded variable elimination: for each unassigned variable `v` with at
+/// most 10 occurrences, resolve every positive clause against every
+/// negative one. Tautological resolvents are dropped (they are always
+/// true). If at most `occs(v)` non-tautological resolvents remain, add them,
+/// drop every clause containing `v`, and compact. Returns the number of
+/// eliminated variables.
+pub fn Solver.eliminate(mut s: Solver) -> u64 {
+    s.backtrack(0)
+    let occs = pp_occurrences(s)
+    let protected = pp_reason_marks(s)
+    let max_occs: u64 = 10
+    let eliminated: u64 = 0
+    for v in 1..=s.max_var {
+        if s.vals[v] != 0 { continue }
+        let v_lit: i32 = v.to_i32()
+        let pos: Vec<u64> = []
+        for ci in occs[lit_idx(v_lit)] {
+            if !s.clauses[ci].garbage { pos.push(ci) }
+        }
+        let neg: Vec<u64> = []
+        for ci in occs[lit_idx(-v_lit)] {
+            if !s.clauses[ci].garbage { neg.push(ci) }
+        }
+        if pos.is_empty() && neg.is_empty() { continue }
+        if pos.len() + neg.len() > max_occs { continue }
+        let blocked = false
+        for ci in pos {
+            if ci < protected.len() && protected[ci] { blocked = true }
+        }
+        for ci in neg {
+            if ci < protected.len() && protected[ci] { blocked = true }
+        }
+        if blocked { continue }
+        let resolvents: Vec<Vec<i32>> = []
+        for p in pos {
+            for n in neg {
+                let res: Vec<i32> = []
+                for lit in s.clauses[p].lits {
+                    if lit != v_lit { pp_push_unique(mut res, lit) }
+                }
+                let taut = false
+                for lit in s.clauses[n].lits {
+                    if lit == -v_lit { continue }
+                    if pp_contains(res, -lit) { taut = true }
+                    pp_push_unique(mut res, lit)
+                }
+                if !taut { resolvents.push(res) }
+            }
+        }
+        if resolvents.len() > pos.len() + neg.len() { continue }
+        for res in resolvents {
+            let before = s.clauses.len()
+            s.add_clause(res)
+            if s.clauses.len() > before {
+                // Register the new clause in the occurrence lists so later
+                // variables see it too.
+                let ci = s.clauses.len() - 1
+                for lit in s.clauses[ci].lits {
+                    occs[lit_idx(lit)].push(ci)
+                }
+            }
+        }
+        for ci in pos { s.clauses[ci].garbage = true }
+        for ci in neg { s.clauses[ci].garbage = true }
+        eliminated += 1
+        if s.inconsistent { break }
+    }
+    let _ = s.pp_compact_clauses()
+    eliminated
+}
+
+// ---------------------------------------------------------------------------
+// The pipeline
+// ---------------------------------------------------------------------------
+
+/// Run the preprocessing pipeline at the root level: subsumption, bounded
+/// variable elimination, then unit propagation and a return to level 0.
+pub fn Solver.preprocess(mut s: Solver) -> PreprocessStats {
+    s.backtrack(0)
+    let before = s.clauses.len()
+    if s.inconsistent {
+        return PreprocessStats { subsumed: 0, eliminated: 0, removed: 0 }
+    }
+    let subsumed = s.subsume()
+    let eliminated = s.eliminate()
+    if !s.inconsistent {
+        if s.propagate() is .Some(_) { s.inconsistent = true }
+        s.backtrack(0)
+    }
+    let after = s.clauses.len()
+    let removed = if before > after { before - after } else { 0 }
+    PreprocessStats { subsumed, eliminated, removed }
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Draw a random CNF with `n` variables and `m` clauses of 1..=3 literals.
+priv fn pp_random_cnf(mut random: std.Tape, n: u64, m: u64) -> Vec<Vec<i32>> {
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        let k = random.pick(3) + 1
+        for _ in 0..k {
+            let v = random.pick(n).to_i32() + 1
+            clause.push(if random.pick(2) == 0 { v } else { -v })
+        }
+        clauses.push(clause)
+    }
+    clauses
+}
+
+/// Largest variable occurring in a clause list.
+priv fn pp_max_var(clauses: Vec<Vec<i32>>) -> u64 {
+    let n: u64 = 0
+    for clause in clauses {
+        for lit in clause {
+            let v = lit_var(lit)
+            if v > n { n = v }
+        }
+    }
+    n
+}
+
+/// A readable rendering of a CNF for failure messages.
+priv fn pp_cnf_text(cnf: Vec<Vec<i32>>) -> str {
+    let out = ""
+    for clause in cnf {
+        for lit in clause {
+            std.text.push_i64(mut out, lit.to_i64())
+            out.push(" ")
+        }
+        out.push("0; ")
+    }
+    out
+}
+
+/// Brute-force satisfiability of the solver's current formula: the live
+/// clauses conjoined with the root-level trail assignments.
+priv fn pp_brute_force_state(s: Solver) -> bool {
+    if s.inconsistent { return false }
+    let clauses = pp_live_clauses(s)
+    let n = s.max_var
+    for bits in 0..(1 << n) {
+        let trail_ok = for lit in s.trail {
+            let truth = ((bits >> (lit_var(lit) - 1)) & 1) == 1
+            if (lit > 0) != truth { break false }
+        } else { true }
+        if !trail_ok { continue }
+        let all_sat = for clause in clauses {
+            let sat = for lit in clause {
+                let truth = ((bits >> (lit_var(lit) - 1)) & 1) == 1
+                if (lit > 0) == truth { break true }
+            } else { false }
+            if !sat { break false }
+        } else { true }
+        if all_sat { return true }
+    }
+    false
+}
+
+/// Assert the watch and reason invariants: every watch entry references a
+/// live clause that watches that literal, and every reason references a
+/// live clause.
+priv fn pp_check_integrity(s: Solver) {
+    for w in 0..s.watches.len() {
+        let lit = lit_from_idx(w)
+        for ci in s.watches[w] {
+            assert ci < s.clauses.len()
+            assert !s.clauses[ci].garbage
+            let lits = s.clauses[ci].lits
+            assert lits.len() >= 2
+            assert lits[0] == lit || lits[1] == lit
+        }
+    }
+    for v in 1..=s.max_var {
+        if s.reasons[v] is .Some(r) {
+            assert r < s.clauses.len()
+            assert !s.clauses[r].garbage
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "subsumption removes a subsumed clause and keeps models" {
+    let original: Vec<Vec<i32>> = [[1, 2], [1, 2, 3], [-1, 3], [2, -3]]
+    let s = Solver.new(3)
+    for clause in original { s.add_clause(clause) }
+    assert s.clauses.len() == 4
+    let removed = s.subsume()
+    assert removed == 1
+    assert s.clauses.len() == 3
+    // Idempotent: nothing else is subsumed now.
+    assert s.subsume() == 0
+    // A subsumed clause is implied by its subsumer, so a model of the
+    // reduced formula still satisfies every original clause.
+    assert s.solve() is .Sat
+    let model = s.model()
+    for clause in original {
+        let sat = false
+        for lit in clause {
+            if (lit > 0) == (model[lit_var(lit) - 1] > 0) { sat = true }
+        }
+        assert sat
+    }
+}
+
+test "subsumption keeps reason clauses" {
+    let s = Solver.new(3)
+    s.add_clause([1, 2])
+    s.add_clause([1, 2, 3])
+    // 2 is assigned at the root with clause 0 as its reason: clause 0 must
+    // survive even if something subsumes it.
+    s.assign(2, .Some(0))
+    s.add_clause([2])
+    let removed = s.subsume()
+    // Clause 0 is protected; the unit [2] subsumes clause 1 ([1, 2, 3])?
+    // No: {2} is a subset of {1, 2, 3}, so clause 1 goes.
+    assert removed == 1
+    assert !s.clauses[0].garbage
+    assert s.reasons[2] is .Some(0)
+}
+
+test "elimination preserves satisfiability" {
+    let cases: Vec<Vec<Vec<i32>>> = [
+        [[1, 3], [-3, 2]],
+        [[1, 3], [-3, -1]],
+        [[1, 2, 3], [-3, 2], [3, -2], [-1, 2]],
+        [[1, 3], [-3, 2], [3, 2], [-2, -1]],
+        [[1, 2], [-1, 2], [1, -2], [-1, -2]],
+    ]
+    let total: u64 = 0
+    for clauses in cases {
+        let n = pp_max_var(clauses)
+        let want = brute_force(n, clauses)
+        let s = Solver.new(n)
+        for clause in clauses { s.add_clause(clause) }
+        total += s.eliminate()
+        let got = pp_brute_force_state(s)
+        if got != want {
+            std.test.fail_msg("elimination changed the verdict $want -> $got for ${pp_cnf_text(clauses)}")
+        }
+        assert (s.solve() is .Sat) == want
+    }
+    assert total > 0
+}
+
+test "elimination respects the occurrence bound" {
+    let s = Solver.new(2)
+    for _ in 0..11 { s.add_clause([1, 2]) }
+    assert s.eliminate() == 0
+    assert s.clauses.len() == 11
+    // At five occurrences variable 1 is pure, so it is eliminated (and the
+    // clauses go with it; variable 2 then has no occurrences left).
+    let t = Solver.new(2)
+    for _ in 0..5 { t.add_clause([1, 2]) }
+    assert t.eliminate() == 1
+    assert t.clauses.is_empty()
+}
+
+test "preprocessing propagates units and returns to level 0" {
+    let s = Solver.new(2)
+    s.add_clause([1, 2])
+    s.add_clause([-1, 2])
+    let stats = s.preprocess()
+    assert stats.eliminated == 1
+    assert s.vals[2] == 1
+    assert s.level() == 0
+    assert s.solve() is .Sat
+    assert s.vals[2] == 1
+}
+
+test "preprocessing keeps the verdict on random formulas" (seed: u64, mut random: std.Tape) {
+    let checked: u64 = 0
+    for _ in 0..30 {
+        checked += 1
+        let n = random.pick(5) + 1
+        let m = random.pick(12) + 1
+        let clauses = pp_random_cnf(mut random, n, m)
+        let want = brute_force(n, clauses)
+        let s = Solver.new(n)
+        for clause in clauses { s.add_clause(clause) }
+        s.preprocess()
+        let got = s.solve() is .Sat
+        if got != want {
+            std.test.fail_msg("preprocess changed the verdict $want -> $got for ${pp_cnf_text(clauses)}")
+        }
+    }
+    assert checked == 30
+}
+
+test "compaction remaps watches and reasons" {
+    let s = Solver.new(3)
+    s.add_clause([1, 2]) // 0
+    s.add_clause([2, 3]) // 1
+    s.add_clause([-1, 3]) // 2
+    // A root-level assignment whose reason is clause 2.
+    s.assign(3, .Some(2))
+    s.clauses[0].garbage = true
+    let removed = s.pp_compact_clauses()
+    assert removed == 1
+    assert s.clauses.len() == 2
+    // Old clause 2 is now clause 1.
+    assert s.reasons[3] is .Some(1)
+    pp_check_integrity(s)
+}
+
+test "watches and reasons stay consistent after preprocessing" {
+    let s = Solver.new(4)
+    s.add_clause([1, 2])
+    s.add_clause([3, 4])
+    // Make 1 false at the root, then propagate: clause 0 assigns 2 with a
+    // reason, which preprocessing must protect.
+    s.assign(-1, .None)
+    s.qhead = 0
+    let _ = s.propagate()
+    assert s.reasons[2] is .Some(0)
+    s.preprocess()
+    pp_check_integrity(s)
+    assert s.solve() is .Sat
+
+    // A fabricated learned clause that is a reason survives the rebuild.
+    let t = Solver.new(4)
+    t.add_clause([1, 2])
+    t.add_clause([-1, 3])
+    t.add_clause([-3, 4])
+    t.clauses.push(Clause { lits: [3, 4], learnt: true, glue: 2, activity: 0.0, garbage: false })
+    t.watches[lit_idx(3)].push(3)
+    t.watches[lit_idx(4)].push(3)
+    t.assign(4, .Some(3))
+    t.preprocess()
+    pp_check_integrity(t)
+    assert t.solve() is .Sat
+}
