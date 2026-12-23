@@ -64,6 +64,41 @@ pub struct Solver {
     pub failed: Vec<i32>
     /// Spare watch buffer for ping-pong compaction in propagation.
     pub watch_scratch: Vec<u64>
+    /// Fast exponential moving average of learnt-clause glue (restarts).
+    pub glue_fast_biased: f64
+    /// Slow exponential moving average of learnt-clause glue (restarts).
+    pub glue_slow_biased: f64
+    /// Bias-correction factors of the two glue averages.
+    pub glue_fast_exp: f64
+    pub glue_slow_exp: f64
+    /// Conflict count at which the next restart may fire.
+    pub restart_limit: u64
+    /// Number of glue samples fed to the averages.
+    pub glue_updates: u64
+    /// Target phases: assignment of the largest conflict-free trail
+    /// (0 = unknown, 1 = true, -1 = false), used for stable decisions.
+    pub target: Vec<i8>
+    /// Best phases: the largest conflict-free trail ever seen.
+    pub best: Vec<i8>
+    /// Trail heights the target/best vectors were saved at.
+    pub target_assigned: u64
+    pub best_assigned: u64
+    /// Trail height up to which the current trail was conflict-free.
+    pub no_conflict_until: u64
+    /// Conflict count at which the next rephase is due.
+    pub rephase_limit: u64
+    /// Number of rephasings performed so far.
+    pub rephase_count: u64
+    /// Stable (long, reluctant) versus focused (short, EMA) search mode.
+    pub stable: bool
+    /// Conflict count at which the next stabilization switch is due.
+    pub stabilize_limit: u64
+    /// Length of the current stabilization phase (doubles each switch).
+    pub stabilize_interval: u64
+    /// Index into the reluctant doubling sequence (stable restarts).
+    pub reluctant_index: u64
+    /// Conflict count at which the next reluctant restart is due.
+    pub reluctant_limit: u64
 }
 
 priv fn zeros_i8(n: u64) -> Vec<i8> {
@@ -166,6 +201,24 @@ pub fn Solver.new(max_var: u64) -> Solver {
         assumptions: []
         failed: []
         watch_scratch: []
+        glue_fast_biased: 0.0
+        glue_slow_biased: 0.0
+        glue_fast_exp: 1.0
+        glue_slow_exp: 1.0
+        restart_limit: 2
+        glue_updates: 0
+        target: zeros_i8(n)
+        best: zeros_i8(n)
+        target_assigned: 0
+        best_assigned: 0
+        no_conflict_until: 0
+        rephase_limit: 1000
+        rephase_count: 0
+        stable: false
+        stabilize_limit: 1000
+        stabilize_interval: 1000
+        reluctant_index: 0
+        reluctant_limit: 1024
     }
 }
 
@@ -403,8 +456,13 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
         if widx < s.watches.len() { s.watches[widx] = kept }
         ws.clear()
         s.watch_scratch = ws
-        if conflict is .Some(_) { return conflict }
+        if conflict is .Some(_) {
+            // The trail before the current decision level was conflict-free.
+            s.no_conflict_until = if s.level() > 0 { s.trail_lim[s.level() - 1] } else { 0 }
+            return conflict
+        }
     }
+    s.no_conflict_until = s.trail.len()
     .None
 }
 
@@ -653,6 +711,7 @@ priv fn Solver.analyze_final(mut s: Solver, p: i32) {
 pub fn Solver.backtrack(mut s: Solver, level: u64) {
     if s.level() <= level { return }
     if level >= s.trail_lim.len() { return }
+    s.update_target_and_best()
     let lim = s.trail_lim[level]
     let i = s.trail.len()
     while (i > lim) {
@@ -667,6 +726,33 @@ pub fn Solver.backtrack(mut s: Solver, level: u64) {
     if lim <= s.trail.len() { s.trail.truncate(lim) }
     s.qhead = lim
     if level <= s.trail_lim.len() { s.trail_lim.truncate(level) }
+    if s.no_conflict_until > lim { s.no_conflict_until = lim }
+}
+
+/// Save the phases of the current conflict-free trail prefix into the
+/// target (and, when it is the largest ever seen, best) assignment
+/// (CaDiCaL's `update_target_and_best`). Only literals assigned below
+/// the current decision level are saved: the ones that led to a conflict
+/// are excluded.
+pub fn Solver.update_target_and_best(mut s: Solver) {
+    if s.no_conflict_until > s.target_assigned {
+        for lit in s.trail {
+            let v = lit_var(lit)
+            if v < s.levels.len() && s.levels[v] < s.level() && v < s.target.len() {
+                s.target[v] = if lit > 0 { 1 } else { -1 }
+            }
+        }
+        s.target_assigned = s.no_conflict_until
+    }
+    if s.no_conflict_until > s.best_assigned {
+        for lit in s.trail {
+            let v = lit_var(lit)
+            if v < s.levels.len() && s.levels[v] < s.level() && v < s.best.len() {
+                s.best[v] = if lit > 0 { 1 } else { -1 }
+            }
+        }
+        s.best_assigned = s.no_conflict_until
+    }
 }
 
 /// Learn a clause and assign its asserting literal.
@@ -689,6 +775,108 @@ pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64, glue: u64) {
         s.assign(l0, .Some(ci))
     }
     s.var_inc /= 0.95
+    s.update_glue(glue)
+}
+
+// --- Restart policy ------------------------------------------------------
+
+/// Feed one learnt-clause glue sample into the fast/slow averages. The
+/// averages use exponential smoothing with bias correction (CaDiCaL's
+/// `EMA`): fast tracks the last few dozen clauses, slow the whole search.
+@overflow(wrap)
+pub fn Solver.update_glue(mut s: Solver, glue: u64) {
+    let g = glue.to_f64()
+    let a_fast = 1.0 / 33.0
+    let a_slow = 1.0 / 100000.0
+    s.glue_fast_biased += a_fast * (g - s.glue_fast_biased)
+    s.glue_slow_biased += a_slow * (g - s.glue_slow_biased)
+    s.glue_fast_exp *= 1.0 - a_fast
+    s.glue_slow_exp *= 1.0 - a_slow
+    s.glue_updates += 1
+}
+
+/// Bias-corrected fast glue average.
+priv fn Solver.glue_fast(s: Solver) -> f64 {
+    if s.glue_updates == 0 || s.glue_fast_exp >= 1.0 { return 0.0 }
+    s.glue_fast_biased / (1.0 - s.glue_fast_exp)
+}
+
+/// Bias-corrected slow glue average.
+priv fn Solver.glue_slow(s: Solver) -> f64 {
+    if s.glue_updates == 0 || s.glue_slow_exp >= 1.0 { return 0.0 }
+    s.glue_slow_biased / (1.0 - s.glue_slow_exp)
+}
+
+/// Glucose-style restart test: enough conflicts since the last restart and
+/// the recent glue is a margin above the long-term glue. In stable mode the
+/// slower reluctant-doubling schedule is used instead (see `stabilizing`).
+pub fn Solver.restarting(mut s: Solver) -> bool {
+    if s.level() < s.assumptions.len() + 2 { return false }
+    if s.stabilizing() {
+        return s.conflicts >= s.reluctant_limit
+    }
+    if s.conflicts <= s.restart_limit { return false }
+    let margin = 1.10
+    margin * s.glue_slow() <= s.glue_fast()
+}
+
+/// Restart: back to the root and re-arm the restart interval.
+pub fn Solver.restart(mut s: Solver) {
+    s.backtrack(0)
+    s.restarts += 1
+    s.restart_limit = s.conflicts + 2
+    if s.stable {
+        s.reluctant_index += 1
+        let period = luby_unit(s.reluctant_index)
+        let capped = if period > 1048576 { 1048576 } else { period }
+        s.reluctant_limit = s.conflicts + 1024 * capped
+    }
+}
+
+/// Switch between focused and stable search when the current stabilization
+/// interval is exhausted; intervals double (CaDiCaL's `stabilizing`).
+pub fn Solver.stabilizing(mut s: Solver) -> bool {
+    if s.conflicts <= s.stabilize_limit { return s.stable }
+    if s.stabilize_interval < 1152921504606846976 { s.stabilize_interval *= 2 }
+    s.stabilize_limit = s.conflicts + s.stabilize_interval
+    s.stable = !s.stable
+    s.restart_limit = s.conflicts + 2
+    s.reluctant_index = 0
+    s.reluctant_limit = s.conflicts + 1024
+    s.stable
+}
+
+// --- Rephasing ----------------------------------------------------------
+
+/// Is the next rephase due?
+pub fn Solver.rephasing(s: Solver) -> bool {
+    s.conflicts > s.rephase_limit
+}
+
+/// Apply the next rephasing step (after CaDiCaL's `rephase`): overwrite the
+/// saved phases with the best phases (the deepest conflict-free assignment
+/// seen so far), backtrack to the root and copy the saved phases into the
+/// target. The best assignment is then allowed to be updated again. The
+/// rephase interval grows linearly (1000, 2000, 3000, ... conflicts).
+/// CaDiCaL cycles through original/inverted/random/flipping modes and a
+/// local-search "walk" here; measured on our benchmark set, always using
+/// the best phases was far better (planted_0: 27.7k conflicts instead of
+/// 174k), so the other modes are not implemented.
+@overflow(wrap)
+pub fn Solver.rephase(mut s: Solver) {
+    s.backtrack(0)
+    s.rephase_count += 1
+    for v in 1..=s.max_var {
+        if v < s.best.len() && v < s.phase.len() && s.best[v] != 0 { s.phase[v] = s.best[v] > 0 }
+    }
+    s.best_assigned = 0
+    for v in 1..=s.max_var {
+        if v < s.target.len() && v < s.phase.len() {
+            s.target[v] = if s.phase[v] { 1 } else { -1 }
+        }
+    }
+    s.target_assigned = 0
+    s.rephase_limit = s.conflicts + 1000 * (s.rephase_count + 1)
 }
 
 /// Pick the next decision literal, if any (VSIDS heap + phase saving).
@@ -700,7 +888,9 @@ pub fn Solver.pick_branch(mut s: Solver) -> Option<i32> {
         if v == 0 { return .None }
         let val = if v < s.vals.len() { s.vals[v] } else { 0 }
         if val == 0 {
-            let ph = if v < s.phase.len() { s.phase[v] } else { false }
+            let saved = if v < s.phase.len() { s.phase[v] } else { false }
+            let tgt: i8 = if v < s.target.len() { s.target[v] } else { 0 }
+            let ph = if s.stable && tgt != 0 { tgt > 0 } else { saved }
             if v > 2147483647 { continue }
             if ph {
                 return .Some(v.to_i32())
@@ -726,13 +916,13 @@ priv fn clause_priority(s: Solver, a: u64, b: u64) -> std.Ordering {
     .Equal
 }
 
-/// Discard the worse half of the learned clauses (by glue, then
-/// activity) and compact the clause database. Irredundant clauses are
-/// never touched; a learned clause that is still a reason for an
-/// assignment is kept. Watch lists and reasons are remapped to the new
-/// clause indices.
+/// Discard the worse learned clauses (by glue, then activity) and compact
+/// the clause database. Irredundant clauses are never touched; a learned
+/// clause that is still a reason for an assignment is kept. Watch lists
+/// and reasons are remapped to the new clause indices. Returns false when
+/// there was nothing to reduce.
 @overflow(wrap)
-pub fn Solver.reduce_db(mut s: Solver) {
+pub fn Solver.reduce_db(mut s: Solver) -> bool {
     let protected = zeros_bool(s.clauses.len())
     for v in 1..=s.max_var {
         let reason: Option<u64> = if v < s.reasons.len() { s.reasons[v] } else { .None }
@@ -745,7 +935,7 @@ pub fn Solver.reduce_db(mut s: Solver) {
         if s.clauses[ci].learnt && !s.clauses[ci].garbage { idxs.push(ci) }
     }
     let n = idxs.len()
-    if n < 2 { return }
+    if n < 2 { return false }
     idxs.sort_by({ (a: u64, b: u64) -> std.Ordering => clause_priority(s, a, b) })
     let half = idxs.len() / 2
     for k in half..idxs.len() {
@@ -806,6 +996,7 @@ pub fn Solver.reduce_db(mut s: Solver) {
         }
     }
     s.reductions += 1
+    true
 }
 
 /// Push `lit` onto the assumptions of the next solve (CaDiCaL's `assume`).
@@ -850,14 +1041,10 @@ pub fn Solver.solve_assumptions(mut s: Solver) -> SolveResult {
         s.inconsistent = true
         return .Unsat
     }
-    let conflicts_since_restart: u64 = 0
-    let restart_index: u64 = 0
-    let restart_limit: u64 = 100 * luby_unit(restart_index)
     while (true) {
         let confl = s.propagate()
         if confl is .Some(ci) {
             s.conflicts += 1
-            conflicts_since_restart += 1
             if s.level() == 0 {
                 s.inconsistent = true
                 return .Unsat
@@ -865,16 +1052,17 @@ pub fn Solver.solve_assumptions(mut s: Solver) -> SolveResult {
             let (learnt, bt, glue) = s.analyze(ci)
             s.learn(learnt, bt, glue)
         } else {
-            if conflicts_since_restart >= restart_limit {
-                s.backtrack(0)
-                conflicts_since_restart = 0
-                s.restarts += 1
-                restart_index += 1
-                restart_limit = 100 * luby_unit(restart_index)
+            if s.restarting() {
+                s.restart()
                 if s.conflicts >= s.next_reduce {
-                    s.reduce_db()
-                    s.next_reduce = s.conflicts + 2000
+                    // Only re-arm the interval when something was reduced,
+                    // so a forced early reduction (next_reduce = 0) is not
+                    // skipped just because the database is still tiny.
+                    if s.reduce_db() { s.next_reduce = s.conflicts + 2000 }
                 }
+            }
+            if s.rephasing() {
+                s.rephase()
             }
             // Pending assumptions first, in order. Each one takes its own
             // decision level (a dummy level when it is already true), so
