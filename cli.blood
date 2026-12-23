@@ -10,13 +10,56 @@ pub struct Solved {
     pub model: Vec<i8>
 }
 
-/// Solve `cnf` and keep the model on SAT.
-pub fn solve_cnf_model(cnf: Cnf) -> Solved {
+/// Parsed command line.
+pub struct CliOptions {
+    /// Input file, or `.None` to read stdin.
+    pub file: Option<str> = .None
+    /// Run subsumption/elimination before search.
+    pub preprocess: bool = false
+    /// Flip budget of the local-search phase (0 disables it).
+    pub walk: u64 = 0
+}
+
+/// Parse command-line arguments:
+///
+///   [--preprocess] [--walk[=N]] [--threads=N] [FILE]
+pub fn parse_args(args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {}
+    for arg in args {
+        if arg == "--preprocess" {
+            opts.preprocess = true
+        } else if arg == "--walk" {
+            opts.walk = 100_000
+        } else if arg.starts_with("--walk=") {
+            opts.walk = std.num.parse_u64(arg[7..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        } else if !arg.starts_with("-") {
+            opts.file = .Some(arg.clone())
+        }
+    }
+    opts
+}
+
+/// Solve `cnf` with the given pipeline and keep the model on SAT.
+pub fn solve_cnf_model_with(cnf: Cnf, opts: CliOptions) -> Solved {
     let solver = Solver.new(cnf.max_var)
     for clause in cnf.clauses { solver.add_clause(clause) }
+    if opts.preprocess && !solver.inconsistent {
+        let _stats = solver.preprocess()
+    }
+    if opts.walk > 0 && !solver.inconsistent {
+        // The parallel variant (walk_parallel, Blood scope/fork) is a
+        // library API needing the Tasks service, so the CLI uses the
+        // serial walk.
+        let _ = solver.walk_improve(opts.walk)
+    }
     let result = solver.solve()
     let model: Vec<i8> = if result is .Sat { solver.model() } else { [] }
     Solved { result, model }
+}
+
+/// Solve `cnf` with the default pipeline (no preprocessing, no walk).
+pub fn solve_cnf_model(cnf: Cnf) -> Solved {
+    solve_cnf_model_with(cnf, CliOptions {})
 }
 
 /// True when `model` satisfies every clause of `cnf`.
@@ -55,11 +98,10 @@ pub fn witness_line(model: Vec<i8>) -> str {
     out
 }
 
-/// Read DIMACS from the first argument, or from stdin when there is none.
-pub fn read_input() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let args = std.os.args()
-    if args.len() > 0 {
-        std.sys.Fs.read_text(args[0])?
+/// Read DIMACS from the configured file, or from stdin when absent.
+pub fn read_input(opts: CliOptions) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if opts.file is .Some(path) {
+        std.sys.Fs.read_text(path)?
     } else {
         let buf = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut buf)? > 0 {}
@@ -67,11 +109,11 @@ pub fn read_input() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fail
     }
 }
 
-/// Solve one DIMACS text, print the status (and witness), and return the
-/// CaDiCaL exit code: 10 SAT, 20 UNSAT, 0 UNKNOWN.
-pub fn run_text(text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Solve one DIMACS text with the given pipeline, print the status (and
+/// witness), and return the CaDiCaL exit code: 10 SAT, 20 UNSAT, 0 UNKNOWN.
+pub fn run_text_with(text: str, opts: CliOptions) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cnf = parse_dimacs(text)
-    let solved = solve_cnf_model(cnf)
+    let solved = solve_cnf_model_with(cnf, opts)
     if solved.result is .Sat {
         if !model_satisfies(cnf, solved.model) {
             std.sys.Stdio.eprintln("c error: solver model does not satisfy the formula")
@@ -88,6 +130,11 @@ pub fn run_text(text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
         std.sys.Stdio.write_out("s UNKNOWN\n")?
         0
     }
+}
+
+/// `run_text_with` using the default pipeline.
+pub fn run_text(text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    run_text_with(text, CliOptions {})?
 }
 
 test "model satisfies the formula it solved" {
@@ -121,5 +168,23 @@ test "run_text reports UNSAT" {
     provide { std.sys.Stdio.Capture } {
         assert run_text("p cnf 1 2\n1 0\n-1 0\n")? == 20
         assert std.sys.Stdio.Capture.stdout_text()? == "s UNSATISFIABLE\n"
+    }
+}
+
+test "parse_args understands the pipeline flags" {
+    let opts = parse_args(["--preprocess", "--walk=5000", "a.cnf"])
+    assert opts.preprocess
+    assert opts.walk == 5000
+    assert opts.file is .Some(_)
+    let defaults = parse_args(["--walk"])
+    assert defaults.walk == 100_000
+    assert defaults.file is .None
+}
+
+test "preprocess and walk pipelines still solve a small formula" {
+    provide { std.sys.Stdio.Capture } {
+        let text = "p cnf 3 3\n1 2 0\n-1 3 0\n-3 0\n"
+        assert run_text_with(text, CliOptions { preprocess: true })? == 10
+        assert run_text_with(text, CliOptions { walk: 20_000 })? == 10
     }
 }

@@ -1,11 +1,14 @@
 namespace cadical_blood
 
-// DIMACS command line: solve a file given as the first argument, or stdin.
+// DIMACS command line:
+//
+//   cadical-blood [--preprocess] [--walk[=N]] [--threads=N] [FILE]
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
-        let text = read_input()?
-        run_text(text)?
+        let opts = parse_args(std.os.args())
+        let text = read_input(opts)?
+        run_text_with(text, opts)?
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("c error: could not read input")
