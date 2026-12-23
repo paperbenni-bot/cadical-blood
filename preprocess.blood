@@ -24,6 +24,34 @@ pub struct PreprocessStats {
     pub removed: u64
 }
 
+/// Knobs for the preprocessing pipeline. The defaults are the production
+/// policy: two subsume+eliminate rounds (CaDiCaL's `elimrounds` default is
+/// also 2), occurrence bound 10, no cap on the eliminated variables, no
+/// extra elimination bound, and a guard that rejects an elimination whose
+/// resolvents grow the literal count by more than 50%.
+@derive(Copy)
+pub struct PreprocessConfig {
+    /// Maximum variables eliminated per `preprocess` call (0 = no cap).
+    pub elim_cap: u64 = 0
+    /// When positive, also cap elimination at `active_vars / elim_cap_frac`
+    /// (the smaller of this and `elim_cap` wins).
+    pub elim_cap_frac: u64 = 0
+    /// Occurrence bound: a variable with more than this many live
+    /// occurrences is not eliminated.
+    pub max_occs: u64 = 10
+    /// Extra resolvents allowed beyond `pos + neg`, CaDiCaL's `elimbound`.
+    pub bound: u64 = 0
+    /// Reject an elimination whose resolvents hold more literals than the
+    /// clauses they replace, times this percentage: 0 disables the guard,
+    /// 100 allows no literal growth, 150 allows 50% growth.
+    pub cost_ratio: u64 = 150
+    /// Number of subsume+eliminate rounds (0 and 1 both mean one round).
+    pub rounds: u64 = 2
+    /// Double `bound` after each round, up to 16, like CaDiCaL's
+    /// `increase_elimination_bound`.
+    pub grow_bound: bool = false
+}
+
 // ---------------------------------------------------------------------------
 // Local helpers (public state only)
 // ---------------------------------------------------------------------------
@@ -205,19 +233,41 @@ pub fn Solver.subsume(mut s: Solver) -> u64 {
 // Bounded variable elimination
 // ---------------------------------------------------------------------------
 
-/// Bounded variable elimination: for each unassigned variable `v` with at
-/// most 10 occurrences, resolve every positive clause against every
-/// negative one. Tautological resolvents are dropped (they are always
-/// true). If at most `occs(v)` non-tautological resolvents remain, add them,
-/// drop every clause containing `v`, and compact. Returns the number of
-/// eliminated variables.
+/// Number of variables eliminated before the cap stops the pass: the
+/// smallest positive bound among `elim_cap` and `active_vars / frac`.
+priv fn pp_elim_cap(s: Solver, cfg: PreprocessConfig) -> u64 {
+    let cap = cfg.elim_cap
+    if cfg.elim_cap_frac == 0 { return cap }
+    let active: u64 = 0
+    for v in 1..=s.max_var {
+        if s.vals[v] == 0 { active += 1 }
+    }
+    let frac_cap = active / cfg.elim_cap_frac
+    if cap == 0 || frac_cap < cap { frac_cap } else { cap }
+}
+
+/// Bounded variable elimination with the default policy (see
+/// `eliminate_with`).
 pub fn Solver.eliminate(mut s: Solver) -> u64 {
+    s.eliminate_with(PreprocessConfig {})
+}
+
+/// Bounded variable elimination: for each unassigned variable `v` with at
+/// most `max_occs` occurrences, resolve every positive clause against every
+/// negative one. Tautological resolvents are dropped (they are always
+/// true). If at most `occs(v) + bound` non-tautological resolvents remain,
+/// add them, drop every clause containing `v`, and compact. Stops after
+/// `elim_cap` variables (or `active_vars / elim_cap_frac` when that is
+/// smaller). Returns the number of eliminated variables.
+pub fn Solver.eliminate_with(mut s: Solver, cfg: PreprocessConfig) -> u64 {
     s.backtrack(0)
     let occs = pp_occurrences(s)
     let protected = pp_reason_marks(s)
-    let max_occs: u64 = 10
+    let max_occs = cfg.max_occs
+    let cap = pp_elim_cap(s, cfg)
     let eliminated: u64 = 0
     for v in 1..=s.max_var {
+        if cap > 0 && eliminated >= cap { break }
         if s.vals[v] != 0 { continue }
         let v_lit: i32 = v.to_i32()
         let pos: Vec<u64> = []
@@ -238,7 +288,11 @@ pub fn Solver.eliminate(mut s: Solver) -> u64 {
             if ci < protected.len() && protected[ci] { blocked = true }
         }
         if blocked { continue }
+        let removed_lits: u64 = 0
+        for i in 0..pos.len() { removed_lits += s.clauses[pos[i]].lits.len() }
+        for i in 0..neg.len() { removed_lits += s.clauses[neg[i]].lits.len() }
         let resolvents: Vec<Vec<i32>> = []
+        let resolvent_lits: u64 = 0
         for p in pos {
             for n in neg {
                 let res: Vec<i32> = []
@@ -251,10 +305,14 @@ pub fn Solver.eliminate(mut s: Solver) -> u64 {
                     if pp_contains(res, -lit) { taut = true }
                     pp_push_unique(mut res, lit)
                 }
-                if !taut { resolvents.push(res) }
+                if !taut {
+                    resolvent_lits += res.len()
+                    resolvents.push(res)
+                }
             }
         }
-        if resolvents.len() > pos.len() + neg.len() { continue }
+        if resolvents.len() > pos.len() + neg.len() + cfg.bound { continue }
+        if cfg.cost_ratio > 0 && resolvent_lits * 100 > removed_lits * cfg.cost_ratio { continue }
         for res in resolvents {
             let before = s.clauses.len()
             s.add_clause(res)
@@ -296,19 +354,51 @@ pub fn Solver.eliminate(mut s: Solver) -> u64 {
 // The pipeline
 // ---------------------------------------------------------------------------
 
+/// Run the preprocessing pipeline with the default policy (see
+/// `preprocess_with`).
+pub fn Solver.preprocess(mut s: Solver) -> PreprocessStats {
+    s.preprocess_with(PreprocessConfig {})
+}
+
 /// Run the preprocessing pipeline at the root level: subsumption, bounded
 /// variable elimination, then unit propagation and a return to level 0.
-pub fn Solver.preprocess(mut s: Solver) -> PreprocessStats {
+/// With `rounds > 1` the pair is repeated, and with `grow_bound` the
+/// elimination bound doubles after every round (0, 1, 2, 4, ..., 16), the
+/// way CaDiCaL raises `lim.elimbound` between preprocessing rounds.
+pub fn Solver.preprocess_with(mut s: Solver, cfg: PreprocessConfig) -> PreprocessStats {
     s.backtrack(0)
     let before = s.clauses.len()
     if s.inconsistent {
         return PreprocessStats { subsumed: 0, eliminated: 0, removed: 0 }
     }
-    let subsumed = s.subsume()
-    let eliminated = s.eliminate()
-    if !s.inconsistent {
-        if s.propagate() is .Some(_) { s.inconsistent = true }
-        s.backtrack(0)
+    let rounds = if cfg.rounds == 0 { 1 } else { cfg.rounds }
+    let cap = pp_elim_cap(s, cfg)
+    let subsumed: u64 = 0
+    let eliminated: u64 = 0
+    let bound = cfg.bound
+    for _ in 0..rounds {
+        if cap > 0 && eliminated >= cap { break }
+        subsumed += s.subsume()
+        let left = if cap == 0 { 0 } else { cap - eliminated }
+        eliminated += s.eliminate_with(PreprocessConfig {
+            elim_cap: left,
+            max_occs: cfg.max_occs,
+            bound: bound,
+            cost_ratio: cfg.cost_ratio,
+        })
+        if !s.inconsistent {
+            if s.propagate() is .Some(_) { s.inconsistent = true }
+            s.backtrack(0)
+        }
+        if s.inconsistent { break }
+        if cfg.grow_bound {
+            if bound == 0 {
+                bound = 1
+            } else if bound < 16 {
+                bound *= 2
+                if bound > 16 { bound = 16 }
+            }
+        }
     }
     let after = s.clauses.len()
     let removed = if before > after { before - after } else { 0 }

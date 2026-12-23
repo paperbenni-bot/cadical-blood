@@ -19,11 +19,24 @@ pub struct CliOptions {
     pub preprocess: bool = true
     /// Flip budget of the local-search phase (0 disables it).
     pub walk: u64 = 0
+    /// Preprocessing knobs (see `PreprocessConfig`); the defaults are the
+    /// production policy.
+    pub pp_elim_cap: u64 = 0
+    pub pp_elim_cap_frac: u64 = 0
+    pub pp_max_occs: u64 = 10
+    pub pp_bound: u64 = 0
+    /// Keep in sync with the `PreprocessConfig` defaults.
+    pub pp_cost_ratio: u64 = 150
+    pub pp_rounds: u64 = 2
+    pub pp_grow_bound: bool = false
 }
 
 /// Parse command-line arguments:
 ///
-///   [--preprocess] [--walk[=N]] [--threads=N] [FILE]
+///   [--preprocess] [--walk[=N]] [--threads=N]
+///   [--pp-elim-cap=N] [--pp-elim-cap-frac=N] [--pp-max-occs=N]
+///   [--pp-bound=N] [--pp-cost-ratio=N] [--pp-rounds=N]
+///   [--pp-grow-bound] [FILE]
 pub fn parse_args(args: Vec<str>) -> CliOptions {
     let opts = CliOptions {}
     for arg in args {
@@ -35,6 +48,20 @@ pub fn parse_args(args: Vec<str>) -> CliOptions {
             opts.walk = 100_000
         } else if arg.starts_with("--walk=") {
             opts.walk = std.num.parse_u64(arg[7..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        } else if arg == "--pp-grow-bound" {
+            opts.pp_grow_bound = true
+        } else if arg.starts_with("--pp-elim-cap=") {
+            opts.pp_elim_cap = std.num.parse_u64(arg[14..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        } else if arg.starts_with("--pp-elim-cap-frac=") {
+            opts.pp_elim_cap_frac = std.num.parse_u64(arg[19..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        } else if arg.starts_with("--pp-max-occs=") {
+            opts.pp_max_occs = std.num.parse_u64(arg[14..]) catch { std.Malformed { .. } => 10, std.Overflow { .. } => 10 }
+        } else if arg.starts_with("--pp-bound=") {
+            opts.pp_bound = std.num.parse_u64(arg[11..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        } else if arg.starts_with("--pp-cost-ratio=") {
+            opts.pp_cost_ratio = std.num.parse_u64(arg[16..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        } else if arg.starts_with("--pp-rounds=") {
+            opts.pp_rounds = std.num.parse_u64(arg[12..]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
         } else if !arg.starts_with("-") {
             opts.file = .Some(arg.clone())
         }
@@ -47,7 +74,15 @@ pub fn solve_cnf_model_with(cnf: Cnf, opts: CliOptions) -> Solved {
     let solver = Solver.new(cnf.max_var)
     for clause in cnf.clauses { solver.add_clause(clause) }
     if opts.preprocess && !solver.inconsistent {
-        let _stats = solver.preprocess()
+        let _stats = solver.preprocess_with(PreprocessConfig {
+            elim_cap: opts.pp_elim_cap,
+            elim_cap_frac: opts.pp_elim_cap_frac,
+            max_occs: opts.pp_max_occs,
+            bound: opts.pp_bound,
+            cost_ratio: opts.pp_cost_ratio,
+            rounds: opts.pp_rounds,
+            grow_bound: opts.pp_grow_bound,
+        })
     }
     if opts.walk > 0 && !solver.inconsistent {
         // The parallel variant (walk_parallel, Blood scope/fork) is a
