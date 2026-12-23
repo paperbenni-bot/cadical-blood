@@ -26,7 +26,7 @@ pub struct CliOptions {
     pub pp_max_occs: u64 = 10
     pub pp_bound: u64 = 0
     /// Keep in sync with the `PreprocessConfig` defaults.
-    pub pp_cost_ratio: u64 = 150
+    pub pp_cost_ratio: u64 = 200
     pub pp_rounds: u64 = 2
     pub pp_grow_bound: bool = false
 }

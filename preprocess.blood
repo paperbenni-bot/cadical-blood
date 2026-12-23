@@ -28,7 +28,8 @@ pub struct PreprocessStats {
 /// policy: two subsume+eliminate rounds (CaDiCaL's `elimrounds` default is
 /// also 2), occurrence bound 10, no cap on the eliminated variables, no
 /// extra elimination bound, and a guard that rejects an elimination whose
-/// resolvents grow the literal count by more than 50%.
+/// resolvents hold more than twice the literals of the clauses they
+/// replace.
 @derive(Copy)
 pub struct PreprocessConfig {
     /// Maximum variables eliminated per `preprocess` call (0 = no cap).
@@ -43,9 +44,11 @@ pub struct PreprocessConfig {
     pub bound: u64 = 0
     /// Reject an elimination whose resolvents hold more literals than the
     /// clauses they replace, times this percentage: 0 disables the guard,
-    /// 100 allows no literal growth, 150 allows 50% growth.
-    pub cost_ratio: u64 = 150
+    /// 100 allows no literal growth, 200 allows 100% growth.
+    pub cost_ratio: u64 = 200
     /// Number of subsume+eliminate rounds (0 and 1 both mean one round).
+    /// Two rounds measured best: more rounds barely move large structured
+    /// encodings and regress small factoring instances.
     pub rounds: u64 = 2
     /// Double `bound` after each round, up to 16, like CaDiCaL's
     /// `increase_elimination_bound`.
@@ -86,14 +89,6 @@ priv fn pp_contains(lits: Vec<i32>, lit: i32) -> bool {
 /// Push `lit` unless it is already present.
 priv fn pp_push_unique(mut lits: Vec<i32>, lit: i32) {
     if !pp_contains(lits, lit) { lits.push(lit) }
-}
-
-/// True when every literal of `a` also occurs in `b`.
-priv fn pp_subset(a: Vec<i32>, b: Vec<i32>) -> bool {
-    for lit in a {
-        if !pp_contains(b, lit) { return false }
-    }
-    true
 }
 
 /// Clauses that are the reason of a current assignment: dropping one would
@@ -191,32 +186,49 @@ pub fn Solver.pp_compact_clauses(mut s: Solver) -> u64 {
 /// again in `reduce_db`, which would lose the only copy), and a clause that
 /// is a reason of a current assignment is kept. Returns the number of
 /// clauses removed.
+///
+/// A candidate `B` that contains all of `A` must in particular contain
+/// `A`'s rarest literal, so only that occurrence list is scanned, and `A`'s
+/// literals are marked once so the subset test is a single pass over `B`.
 pub fn Solver.subsume(mut s: Solver) -> u64 {
     let occs = pp_occurrences(s)
     let protected = pp_reason_marks(s)
     let removed: Vec<bool> = []
     for _ in 0..s.clauses.len() { removed.push(false) }
+    let marks: Vec<bool> = []
+    for _ in 0..s.watches.len() { marks.push(false) }
     for a in 0..s.clauses.len() {
         if s.clauses[a].garbage || removed[a] { continue }
-        if s.clauses[a].lits.is_empty() {
+        let a_lits = s.clauses[a].lits
+        if a_lits.is_empty() {
             s.inconsistent = true
             continue
         }
-        let a_lits = s.clauses[a].lits
         let a_len = a_lits.len()
+        let rarest = lit_idx(a_lits[0])
         for lit in a_lits {
-            for b in occs[lit_idx(lit)] {
-                if b == a || removed[b] || s.clauses[b].garbage { continue }
-                if protected[b] { continue }
-                let b_len = s.clauses[b].lits.len()
-                if b_len < a_len { continue }
-                // Equal sets: keep the lower index only, so a pair is never
-                // removed in both directions.
-                if b_len == a_len && b < a { continue }
-                if !s.clauses[b].learnt && s.clauses[a].learnt { continue }
-                if pp_subset(a_lits, s.clauses[b].lits) { removed[b] = true }
-            }
+            if occs[lit_idx(lit)].len() < occs[rarest].len() { rarest = lit_idx(lit) }
         }
+        for lit in a_lits { marks[lit_idx(lit)] = true }
+        for b in occs[rarest] {
+            if b == a || removed[b] || s.clauses[b].garbage { continue }
+            if protected[b] { continue }
+            let b_lits = s.clauses[b].lits
+            let b_len = b_lits.len()
+            if b_len < a_len { continue }
+            // Equal sets: keep the lower index only, so a pair is never
+            // removed in both directions.
+            if b_len == a_len && b < a { continue }
+            if !s.clauses[b].learnt && s.clauses[a].learnt { continue }
+            // Clauses hold no repeated literals, so `A` is a subset of `B`
+            // exactly when all `a_len` of its literals occur in `B`.
+            let common: u64 = 0
+            for lit in b_lits {
+                if marks[lit_idx(lit)] { common += 1 }
+            }
+            if common == a_len { removed[b] = true }
+        }
+        for lit in a_lits { marks[lit_idx(lit)] = false }
     }
     let count: u64 = 0
     for ci in 0..removed.len() {
@@ -520,6 +532,21 @@ test "subsumption removes a subsumed clause and keeps models" {
         }
         assert sat
     }
+}
+
+test "subsumption scans the rarest literal and compares whole sets" {
+    let s = Solver.new(10)
+    // Literal 1 is frequent, 4 rare: the candidate scan is driven by 4, but
+    // the subset test must still see every literal of the subsumer.
+    for i in 5..10 { s.add_clause([1, -4, i.to_i32()]) }
+    s.add_clause([1, 2]) // 5
+    s.add_clause([2, 1]) // 6: same set, higher index -> dropped
+    s.add_clause([1, 2, 3]) // 7: superset -> dropped
+    s.add_clause([1, 3]) // 8: shares 1 but not 2 -> kept
+    let removed = s.subsume()
+    assert removed == 2
+    assert s.clauses.len() == 7
+    assert s.solve() is .Sat
 }
 
 test "subsumption keeps reason clauses" {
