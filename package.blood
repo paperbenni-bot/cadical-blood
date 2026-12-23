@@ -1,0 +1,5 @@
+Package {
+    name: "cadical_blood"
+    version: "0.1.0"
+    entry: "cadical_blood.main"
+}

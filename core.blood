@@ -1,0 +1,122 @@
+namespace cadical_blood
+
+// Core literal helpers and the DIMACS reader.
+//
+// Literals are encoded exactly like CaDiCaL: a signed 32-bit integer,
+// positive for the variable itself and negative for its negation.
+// Variables are 1-based.  Watch/assignment arrays are indexed by
+// `lit_idx` (an unsigned literal: 2*var + sign bit).
+
+/// Absolute value of a literal as a variable index.
+pub fn lit_var(lit: i32) -> u64 {
+    let v: i64 = lit.to_i64()
+    (if v < 0 { -v } else { v }).to_u64()
+}
+
+/// Unsigned literal index used for per-literal arrays: 2*var + (lit < 0).
+pub fn lit_idx(lit: i32) -> u64 {
+    let var = lit_var(lit)
+    var * 2 + (if lit < 0 { 1 } else { 0 })
+}
+
+/// Reconstruct a literal from an unsigned literal index.
+pub fn lit_from_idx(idx: u64) -> i32 {
+    let var: i32 = (idx / 2).to_i32()
+    if idx % 2 == 1 { -var } else { var }
+}
+
+/// Negation.
+pub fn lit_neg(lit: i32) -> i32 { -lit }
+
+/// A parsed DIMACS formula (clauses as literal vectors).
+pub struct Cnf {
+    pub max_var: u64
+    pub clauses: Vec<Vec<i32>>
+}
+
+/// DIMACS parse errors.
+pub enum DimacsError {
+    /// A line the reader could not make sense of, with its 1-based number.
+    Bad { line: u64 }
+}
+
+/// Parse a DIMACS integer token, mapping malformed/overflowing tokens to 0.
+priv fn parse_token(token: str) -> i64 {
+    std.num.parse_i64(token) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+/// Parse DIMACS text (relaxed: a missing header is allowed and the
+/// clause count is not enforced, comments start with 'c').
+pub fn parse_dimacs(text: str) -> Cnf {
+    let clauses: Vec<Vec<i32>> = []
+    let clause: Vec<i32> = []
+    let max_var: u64 = 0
+    let lineno: u64 = 0
+    for line in text.lines() {
+        lineno += 1
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("c") { continue }
+        if trimmed.starts_with("p") { continue }
+        for token in trimmed.split(" ") {
+            if token.is_empty() { continue }
+            let n = parse_token(token)
+            if n == 0 {
+                clauses.push(clause)
+                clause = []
+            } else {
+                let lit: i32 = n.to_i32()
+                let var = lit_var(lit)
+                if var > max_var { max_var = var }
+                clause.push(lit)
+            }
+        }
+    }
+    Cnf { max_var, clauses }
+}
+
+/// Render a formula back to DIMACS (for round-trip tests).
+pub fn render_dimacs(cnf: Cnf) -> str {
+    let out = "p cnf ${cnf.max_var} ${cnf.clauses.len()}\n"
+    for clause in cnf.clauses {
+        for lit in clause {
+            out.push("${lit} ")
+        }
+        out.push("0\n")
+    }
+    out
+}
+
+test "literal encoding round trips" {
+    assert lit_var(-7) == 7
+    assert lit_var(7) == 7
+    assert lit_idx(7) == 14
+    assert lit_idx(-7) == 15
+    assert lit_from_idx(14) == 7
+    assert lit_from_idx(15) == -7
+    assert lit_neg(3) == -3
+}
+
+test "parses a small formula" {
+    let cnf = parse_dimacs("c hi\np cnf 3 2\n1 -2 0\n3 0\n")
+    assert cnf.max_var == 3
+    assert cnf.clauses.len() == 2
+    assert cnf.clauses[0].len() == 2
+    assert cnf.clauses[0][1] == -2
+    assert cnf.clauses[1][0] == 3
+}
+
+test "renders and re-parses" {
+    let cnf = parse_dimacs("p cnf 2 2\n1 2 0\n-1 0\n")
+    let again = parse_dimacs(render_dimacs(cnf))
+    assert again.max_var == 2
+    assert again.clauses.len() == 2
+}
+
+test "tolerates a truncated clause" {
+    // No header clause-count enforcement: the trailing partial clause is
+    // simply dropped (the solver adds clauses through the parser only via
+    // complete 0-terminated lines in the CLI path).
+    let cnf = parse_dimacs("p cnf 1 1\n1\n")
+    assert cnf.clauses.is_empty()
+}
