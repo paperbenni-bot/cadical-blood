@@ -1,0 +1,402 @@
+namespace cadical_fuzz
+
+// Seeded CNF family generators and in-process differential checks for the
+// Blood SAT solver.  Every instance is a pure function of (family, seed),
+// so a reported failure reproduces exactly:
+//
+//   tools/fuzz.sh                  # generate, diff against CaDiCaL, replay
+//   tools/fuzz.sh --seeds 200      # more instances per family
+//
+// tools/fuzz.sh emits a corpus through the `emit corpus from FUZZ_OUT`
+// test below and compares the CLI against the C++ oracle; the plain
+// `blood test` checks compare verdicts against brute force and validate
+// SAT models clause by clause.
+
+/// Number of generator families.
+pub const FAMILIES: u64 = 8
+
+/// Family name for a family id (ids outside the range clamp to the last).
+pub fn family_name(family: u64) -> str {
+    if family == 0 { return "random_ksat" }
+    if family == 1 { return "planted" }
+    if family == 2 { return "xor" }
+    if family == 3 { return "unit_heavy" }
+    if family == 4 { return "duplicates" }
+    if family == 5 { return "tautologies" }
+    if family == 6 { return "empty" }
+    "long_clauses"
+}
+
+// ---------------------------------------------------------------------------
+// A tiny reproducible PRNG (xorshift64*), independent of std.Tape so the
+// generators also run outside the test harness.
+// ---------------------------------------------------------------------------
+
+/// Deterministic generator state.
+pub struct Rng {
+    pub state: u64
+}
+
+/// Seed a generator; seed 0 is fine (the state is mixed and never 0).
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = seed ^ 0x9E3779B97F4A7C15
+    Rng { state: if s == 0 { 0xD1B54A32D192ED03 } else { s } }
+}
+
+/// Next raw 64-bit value (xorshift64).
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    x
+}
+
+/// Uniform-ish value in `0..n` (`0` when `n == 0`).
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    if n == 0 { 0 } else { r.next() % n }
+}
+
+/// Uniform-ish value in `lo..=hi`.
+pub fn Rng.between(mut r: Rng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo { lo } else { lo + r.below(hi - lo + 1) }
+}
+
+// ---------------------------------------------------------------------------
+// Building blocks
+// ---------------------------------------------------------------------------
+
+fn finish(n: u64, move clauses: Vec<Vec<i32>>) -> cadical_blood.Cnf {
+    cadical_blood.Cnf { max_var: n, clauses }
+}
+
+fn rand_lit(mut r: Rng, n: u64) -> i32 {
+    let v = (r.below(n) + 1).to_i32()
+    if r.below(2) == 0 { v } else { -v }
+}
+
+/// Push `k` literals over distinct variables (fewer if `n < k`).
+fn push_distinct(mut r: Rng, mut clause: Vec<i32>, n: u64, k: u64) {
+    let tries: u64 = 0
+    while clause.len() < k && tries < k * 8 + 8 {
+        tries += 1
+        let lit = rand_lit(mut r, n)
+        let v = cadical_blood.lit_var(lit)
+        let dup = false
+        for q in clause {
+            if cadical_blood.lit_var(q) == v { dup = true }
+        }
+        if !dup { clause.push(lit) }
+    }
+}
+
+/// Variable count: a 4..=cap draw when `cap > 0` (brute-force tests),
+/// else the family's full lo..=hi range.
+fn pick_n(mut r: Rng, cap: u64, lo: u64, hi: u64) -> u64 {
+    if cap > 0 { 4 + r.below(cap - 3) } else { r.between(lo, hi) }
+}
+
+/// Clauses per variable, in percent, near the k-SAT phase transition.
+fn ksat_ratio_percent(k: u64) -> u64 {
+    if k == 2 { 100 } else if k == 3 { 426 } else if k == 4 { 993 } else { 2110 }
+}
+
+// ---------------------------------------------------------------------------
+// Families
+// ---------------------------------------------------------------------------
+
+// Random k-SAT: k in 2..=5, n in 8..=120, clause density jittered around
+// the phase transition.
+fn gen_random_ksat(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let k = 2 + r.below(4)
+    let n = pick_n(mut r, cap, 8, 120)
+    let jitter = 60 + r.below(81)
+    let m0 = (n * ksat_ratio_percent(k) * jitter) / 10000
+    let m = if m0 < 1 { 1 } else if m0 > 4000 { 4000 } else { m0 }
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        push_distinct(mut r, mut clause, n, k)
+        clauses.push(clause)
+    }
+    finish(n, move clauses)
+}
+
+// Planted SAT: draw an assignment, then only clauses it satisfies.
+fn gen_planted(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let k = 2 + r.below(4)
+    let n = pick_n(mut r, cap, 8, 120)
+    let assign: Vec<bool> = []
+    for _ in 0..n { assign.push(r.below(2) == 1) }
+    let base = ksat_ratio_percent(k) * 9 / 10
+    let m0 = (n * base) / 100 + r.below(n + 1)
+    let m = if m0 > 4000 { 4000 } else { m0 }
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        push_distinct(mut r, mut clause, n, k)
+        if clause.is_empty() { continue }
+        let sat = false
+        for lit in clause {
+            let v = cadical_blood.lit_var(lit)
+            if (lit > 0) == assign[v - 1] { sat = true }
+        }
+        if !sat {
+            let i = r.below(clause.len())
+            let v = cadical_blood.lit_var(clause[i])
+            let vi: i32 = v.to_i32()
+            clause[i] = if assign[v - 1] { vi } else { -vi }
+        }
+        clauses.push(clause)
+    }
+    finish(n, move clauses)
+}
+
+fn push_xor2(mut clauses: Vec<Vec<i32>>, a: i32, b: i32, parity: bool) {
+    if parity {
+        clauses.push([a, b])
+        clauses.push([-a, -b])
+    } else {
+        clauses.push([a, -b])
+        clauses.push([-a, b])
+    }
+}
+
+// XOR-heavy: a chain of two-variable XOR constraints plus a closing parity
+// constraint (half of the seeds are inconsistent -> UNSAT), optionally with
+// random 3-clause noise.
+fn gen_xor(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let n = pick_n(mut r, cap, 6, 40)
+    let clauses: Vec<Vec<i32>> = []
+    let chain: bool = false
+    let i: u64 = 1
+    while i < n {
+        let a: i32 = i.to_i32()
+        let b: i32 = (i + 1).to_i32()
+        let bit = r.below(2) == 1
+        push_xor2(mut clauses, a, b, bit)
+        if bit { chain = !chain }
+        i += 1
+    }
+    // The chain forces x_n = x_1 xor chain; the closing constraint is
+    // either consistent or contradictory.
+    let closing = if r.below(2) == 0 { chain } else { !chain }
+    push_xor2(mut clauses, 1, n.to_i32(), closing)
+    // Noise: a few ordinary 3-clauses so the instance is not pure XOR.
+    if r.below(2) == 0 {
+        let noise = n / 2 + r.below(n + 1)
+        for _ in 0..noise {
+            let clause: Vec<i32> = []
+            push_distinct(mut r, mut clause, n, 3)
+            clauses.push(clause)
+        }
+    }
+    finish(n, move clauses)
+}
+
+// Unit-heavy: many unit clauses plus 3-clauses, so propagation dominates.
+fn gen_unit_heavy(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let n = pick_n(mut r, cap, 5, 90)
+    let clauses: Vec<Vec<i32>> = []
+    for v in 1..=n {
+        if r.below(3) == 0 {
+            let lit: i32 = v.to_i32()
+            clauses.push([if r.below(2) == 0 { lit } else { -lit }])
+        }
+    }
+    let m = n / 2 + r.below(n + 1)
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        push_distinct(mut r, mut clause, n, 3)
+        clauses.push(clause)
+    }
+    finish(n, move clauses)
+}
+
+// Duplicate literals (and both polarities) inside clauses.
+fn gen_duplicates(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let n = pick_n(mut r, cap, 8, 120)
+    let m = n + r.below(n + 1)
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        let size = 2 + r.below(5)
+        for _ in 0..size {
+            let lit = rand_lit(mut r, n)
+            clause.push(lit)
+            if r.below(3) == 0 { clause.push(lit) }
+        }
+        clauses.push(clause)
+    }
+    finish(n, move clauses)
+}
+
+// Tautological clauses mixed with ordinary ones.
+fn gen_tautologies(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let n = pick_n(mut r, cap, 8, 120)
+    let m = n + r.below(2 * n + 1)
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        if r.below(2) == 0 {
+            let v = (r.below(n) + 1).to_i32()
+            clause.push(v)
+            clause.push(-v)
+            if r.below(2) == 0 { clause.push(rand_lit(mut r, n)) }
+        } else {
+            let size = 2 + r.below(3)
+            for _ in 0..size { clause.push(rand_lit(mut r, n)) }
+        }
+        clauses.push(clause)
+    }
+    // A unit or two keeps the tautology family from being trivially SAT.
+    if r.below(2) == 0 { clauses.push([rand_lit(mut r, n)]) }
+    finish(n, move clauses)
+}
+
+// Empty clauses, empty formulas and near-empty clauses.
+fn gen_empty(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let n = if r.below(4) == 0 { 0 } else if cap > 0 { 1 + r.below(cap) } else { 1 + r.below(20) }
+    let m = r.below(6)
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let kind = r.below(10)
+        if kind < 5 {
+            clauses.push([])
+        } else if kind < 8 {
+            if n > 0 { clauses.push([rand_lit(mut r, n)]) }
+        } else if n > 0 {
+            let clause: Vec<i32> = []
+            push_distinct(mut r, mut clause, n, 2 + r.below(3))
+            clauses.push(clause)
+        }
+    }
+    finish(n, move clauses)
+}
+
+// Long clauses (10..50 literals), sampled with repetition.
+fn gen_long_clauses(mut r: Rng, cap: u64) -> cadical_blood.Cnf {
+    let n = pick_n(mut r, cap, 30, 120)
+    let k = 10 + r.below(41)
+    let m = n / 2 + r.below(n + 1)
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        for _ in 0..k { clause.push(rand_lit(mut r, n)) }
+        clauses.push(clause)
+    }
+    finish(n, move clauses)
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+fn gen(family: u64, seed: u64, cap: u64) -> cadical_blood.Cnf {
+    let r = Rng.new(seed ^ (family * 0x9E3779B1))
+    if family == 0 { return gen_random_ksat(mut r, cap) }
+    if family == 1 { return gen_planted(mut r, cap) }
+    if family == 2 { return gen_xor(mut r, cap) }
+    if family == 3 { return gen_unit_heavy(mut r, cap) }
+    if family == 4 { return gen_duplicates(mut r, cap) }
+    if family == 5 { return gen_tautologies(mut r, cap) }
+    if family == 6 { return gen_empty(mut r, cap) }
+    gen_long_clauses(mut r, cap)
+}
+
+/// The full-size instance for (family, seed): up to 120 variables.
+pub fn generate(family: u64, seed: u64) -> cadical_blood.Cnf { gen(family, seed, 0) }
+
+/// A small instance (at most 12 variables) for the fast brute-force check.
+pub fn generate_small(family: u64, seed: u64) -> cadical_blood.Cnf { gen(family, seed, 12) }
+
+/// A wider instance (at most 18 variables) for the deeper brute-force check.
+pub fn generate_brute(family: u64, seed: u64) -> cadical_blood.Cnf { gen(family, seed, 18) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "generators are reproducible and stay in range" {
+    for family in 0..FAMILIES {
+        for seed in 0..8 {
+            let a = generate(family, seed)
+            let b = generate(family, seed)
+            assert a.max_var == b.max_var
+            assert a.clauses.len() == b.clauses.len()
+            for ci in 0..a.clauses.len() {
+                assert a.clauses[ci].len() == b.clauses[ci].len()
+                for li in 0..a.clauses[ci].len() {
+                    let lit = a.clauses[ci][li]
+                    assert lit == b.clauses[ci][li]
+                    assert cadical_blood.lit_var(lit) >= 1
+                    assert cadical_blood.lit_var(lit) <= a.max_var
+                }
+            }
+        }
+    }
+}
+
+test "wider families agree with brute force" {
+    for family in 0..FAMILIES {
+        for seed in 0..4 {
+            let cnf = generate_brute(family, seed)
+            assert cnf.max_var <= 18
+            let solved = cadical_blood.solve_cnf_model(cnf)
+            let want = cadical_blood.brute_force(cnf.max_var, cnf.clauses)
+            let got = solved.result is .Sat
+            if got != want {
+                std.test.fail_msg("family=${family_name(family)} seed=$seed sat=$got brute=$want")
+            }
+            if got && !cadical_blood.model_satisfies(cnf, solved.model) {
+                std.test.fail_msg("family=${family_name(family)} seed=$seed has an invalid model")
+            }
+        }
+    }
+}
+
+test "families agree with brute force and models satisfy" {
+    let checked: u64 = 0
+    for family in 0..FAMILIES {
+        for seed in 0..24 {
+            let cnf = generate_small(family, seed)
+            assert cnf.max_var <= 12
+            let solved = cadical_blood.solve_cnf_model(cnf)
+            let want = cadical_blood.brute_force(cnf.max_var, cnf.clauses)
+            let got = solved.result is .Sat
+            if got != want {
+                std.test.fail_msg("family=${family_name(family)} seed=$seed sat=$got brute=$want")
+            }
+            if got && !cadical_blood.model_satisfies(cnf, solved.model) {
+                std.test.fail_msg("family=${family_name(family)} seed=$seed has an invalid model")
+            }
+            checked += 1
+        }
+    }
+    assert checked == FAMILIES * 24
+}
+
+// Shell hook: emit the corpus the driver fuzzes.
+//   FUZZ_OUT=DIR FUZZ_SEEDS=N tools/fuzz.sh
+test "emit corpus from FUZZ_OUT" {
+    provide { std.sys.Host } {
+        let out = std.sys.Env.var("FUZZ_OUT") ?? ""
+        if out.is_empty() { return }
+        let seeds = std.num.parse_u64(std.sys.Env.var("FUZZ_SEEDS") ?? "65") catch {
+            std.Malformed { .. } => 65,
+            std.Overflow { .. } => 65,
+        }
+        std.sys.Fs.make_dir_all(out)?
+        let manifest = ""
+        for family in 0..FAMILIES {
+            for seed in 0..seeds {
+                let cnf = generate(family, seed)
+                let path = "$out/${family_name(family)}_$seed.cnf"
+                std.sys.write_text(path, cadical_blood.render_dimacs(cnf))?
+                manifest.push("${family_name(family)} $seed $path\n")
+            }
+        }
+        std.sys.write_text("$out/manifest.txt", manifest)?
+    }
+}
