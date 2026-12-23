@@ -1,13 +1,26 @@
 namespace cadical_blood
 
-pub fn greet() -> str {
-    "hello from cadical_blood\n"
+// DIMACS command line: solve a file given as the first argument, or stdin.
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let text = read_input()?
+        run_text(text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("c error: could not read input")
+            0
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("c error: input is not valid text")
+            0
+        },
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
-}
-
-test "greets" {
-    assert greet() == "hello from cadical_blood\n"
+test "witness of a tiny formula satisfies it" {
+    let cnf = parse_dimacs("p cnf 3 2\n1 -2 0\n2 3 0\n")
+    let solved = solve_cnf_model(cnf)
+    assert solved.result is .Sat
+    assert model_satisfies(cnf, solved.model)
 }

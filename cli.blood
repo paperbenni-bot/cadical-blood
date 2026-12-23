@@ -1,0 +1,125 @@
+namespace cadical_blood
+
+// Command-line front end: DIMACS input, solving with the model kept,
+// witness rendering and the CaDiCaL-style `s`/`v` output.
+
+/// A solve result together with the model when satisfiable.
+pub struct Solved {
+    pub result: SolveResult
+    /// Value of each variable: `model[v - 1]` is variable `v`.
+    pub model: Vec<i8>
+}
+
+/// Solve `cnf` and keep the model on SAT.
+pub fn solve_cnf_model(cnf: Cnf) -> Solved {
+    let solver = Solver.new(cnf.max_var)
+    for clause in cnf.clauses { solver.add_clause(clause) }
+    let result = solver.solve()
+    let model: Vec<i8> = if result is .Sat { solver.model() } else { [] }
+    Solved { result, model }
+}
+
+/// True when `model` satisfies every clause of `cnf`.
+pub fn model_satisfies(cnf: Cnf, model: Vec<i8>) -> bool {
+    for clause in cnf.clauses {
+        let sat = false
+        for lit in clause {
+            let var = lit_var(lit)
+            if var >= 1 && var <= model.len() {
+                let val = model[var - 1]
+                if (lit > 0 && val > 0) || (lit < 0 && val < 0) { sat = true }
+            }
+        }
+        if !sat { return false }
+    }
+    true
+}
+
+/// Witness literals for a model: `v` when true, `-v` when false.
+pub fn witness_lits(model: Vec<i8>) -> Vec<i32> {
+    let lits: Vec<i32> = []
+    for i in 0..model.len() {
+        let v: i32 = (i + 1).to_i32()
+        lits.push(if model[i] > 0 { v } else { -v })
+    }
+    lits
+}
+
+/// The `v <lits> 0` witness line for a model.
+pub fn witness_line(model: Vec<i8>) -> str {
+    let out = "v"
+    for lit in witness_lits(model) {
+        out.push(" $lit")
+    }
+    out.push(" 0\n")
+    out
+}
+
+/// Read DIMACS from the first argument, or from stdin when there is none.
+pub fn read_input() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        std.sys.Fs.read_text(args[0])?
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+        buf.to_str()?
+    }
+}
+
+/// Solve one DIMACS text, print the status (and witness), and return the
+/// CaDiCaL exit code: 10 SAT, 20 UNSAT, 0 UNKNOWN.
+pub fn run_text(text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cnf = parse_dimacs(text)
+    let solved = solve_cnf_model(cnf)
+    if solved.result is .Sat {
+        if !model_satisfies(cnf, solved.model) {
+            std.sys.Stdio.eprintln("c error: solver model does not satisfy the formula")
+            0
+        } else {
+            std.sys.Stdio.write_out("s SATISFIABLE\n")?
+            std.sys.Stdio.write_out(witness_line(solved.model))?
+            10
+        }
+    } else if solved.result is .Unsat {
+        std.sys.Stdio.write_out("s UNSATISFIABLE\n")?
+        20
+    } else {
+        std.sys.Stdio.write_out("s UNKNOWN\n")?
+        0
+    }
+}
+
+test "model satisfies the formula it solved" {
+    let cnf = parse_dimacs("p cnf 2 2\n1 2 0\n-1 2 0\n")
+    let solved = solve_cnf_model(cnf)
+    assert solved.result is .Sat
+    assert model_satisfies(cnf, solved.model)
+}
+
+test "model check rejects a falsified clause" {
+    let cnf = parse_dimacs("p cnf 2 1\n1 -2 0\n")
+    assert model_satisfies(cnf, [1, -1])
+    assert !model_satisfies(cnf, [-1, 1])
+}
+
+test "witness line lists every variable" {
+    assert witness_line([1, -1, 0]) == "v 1 -2 -3 0\n"
+    assert witness_lits([1, -1]) == [1, -2]
+}
+
+test "run_text reports SAT with a witness" {
+    provide { std.sys.Stdio.Capture } {
+        assert run_text("p cnf 2 1\n1 2 0\n")? == 10
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("s SATISFIABLE\nv ")
+        assert out.ends_with(" 0\n")
+    }
+}
+
+test "run_text reports UNSAT" {
+    provide { std.sys.Stdio.Capture } {
+        assert run_text("p cnf 1 2\n1 0\n-1 0\n")? == 20
+        assert std.sys.Stdio.Capture.stdout_text()? == "s UNSATISFIABLE\n"
+    }
+}

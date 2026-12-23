@@ -660,7 +660,10 @@ pub fn Solver.reduce_db(mut s: Solver) {
 /// Solve the formula (CDCL with Luby restarts and database reduction).
 pub fn Solver.solve(mut s: Solver) -> SolveResult {
     if s.inconsistent { return .Unsat }
-    if s.propagate() is .Some(_) { return .Unsat }
+    if s.propagate() is .Some(_) {
+        s.inconsistent = true
+        return .Unsat
+    }
     let conflicts_since_restart: u64 = 0
     let restart_index: u64 = 0
     let restart_limit: u64 = 100 * luby_unit(restart_index)
@@ -669,7 +672,10 @@ pub fn Solver.solve(mut s: Solver) -> SolveResult {
         if confl is .Some(ci) {
             s.conflicts += 1
             conflicts_since_restart += 1
-            if s.level() == 0 { return .Unsat }
+            if s.level() == 0 {
+                s.inconsistent = true
+                return .Unsat
+            }
             let (learnt, bt, glue) = s.analyze(ci)
             s.learn(learnt, bt, glue)
         } else {
@@ -985,4 +991,17 @@ test "stress: pigeonhole 7 into 6 is unsat" {
     assert solver.solve() is .Unsat
     assert solver.restarts > 0
     assert solver.reductions > 0
+}
+
+test "re-solving after unsat stays unsat" {
+    // The solver state after an UNSAT result used to be re-enterable: the
+    // stale conflicting trail plus advanced qhead let a second solve skip
+    // the conflicting literal and answer SAT.  Unsat is now latched.
+    let s = Solver.new(2)
+    s.add_clause([-1, -1])
+    s.add_clause([-2])
+    s.add_clause([1])
+    assert s.solve() is .Unsat
+    s.add_clause([2, -1, 1])
+    assert s.solve() is .Unsat
 }

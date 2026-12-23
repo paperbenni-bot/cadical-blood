@@ -1,0 +1,484 @@
+namespace cadical_blood
+
+// Blood-specific verification and performance harnesses for the SAT
+// solver. Nothing here changes the solver: every helper only calls its
+// public API, so this file is a pure add-on.
+//
+// Run with:
+//   blood test verify.blood        // property, budget, refinement, model-check tests
+//   blood bench -k php             // the propagation-throughput bench
+//
+// The seeded property tests (`seed: u64, mut random: std.Tape`) run
+// seeds 0..7 by default; `--seeds 0:100` sweeps more.
+
+// ---------------------------------------------------------------------------
+// Random CNF generation, the model checker and small oracles
+// ---------------------------------------------------------------------------
+
+/// Draw a random CNF with `n` variables and `m` clauses of 1..=3 literals.
+priv fn random_cnf(mut random: std.Tape, n: u64, m: u64) -> Vec<Vec<i32>> {
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        let k = random.pick(3) + 1
+        for _ in 0..k {
+            let v = random.pick(n).to_i32() + 1
+            clause.push(if random.pick(2) == 0 { v } else { -v })
+        }
+        clauses.push(clause)
+    }
+    clauses
+}
+
+/// A model checker: every clause must have at least one literal true
+/// under `model` (`model[v - 1]` is variable `v`'s value, `> 0` true).
+/// An unassigned or out-of-range variable counts as a failure, so a
+/// partial model never satisfies.
+priv fn verify_model_satisfies(n: u64, clauses: Vec<Vec<i32>>, model: Vec<i8>) -> bool {
+    for clause in clauses {
+        let sat = false
+        for lit in clause {
+            let var = lit_var(lit)
+            if var == 0 || var > n { return false }
+            let v = model[var - 1]
+            if v == 0 { return false }
+            if (lit > 0) == (v > 0) { sat = true }
+        }
+        if !sat { return false }
+    }
+    true
+}
+
+/// Brute-force check that `candidate` is implied by the formula
+/// (`n`, `clauses`): no assignment satisfies every clause while
+/// falsifying the candidate. Exponential; tiny formulas only.
+priv fn implied(n: u64, clauses: Vec<Vec<i32>>, candidate: Vec<i32>) -> bool {
+    for bits in 0..(1 << n) {
+        let satisfies = for clause in clauses {
+            let sat = false
+            for lit in clause {
+                let truth = ((bits >> (lit_var(lit) - 1)) & 1) == 1
+                if (lit > 0) == truth { sat = true }
+            }
+            if !sat { break false }
+        } else { true }
+        if satisfies {
+            let falsified = true
+            for lit in candidate {
+                let truth = ((bits >> (lit_var(lit) - 1)) & 1) == 1
+                if (lit > 0) == truth { falsified = false }
+            }
+            if falsified { return false }
+        }
+    }
+    true
+}
+
+/// A readable rendering of a CNF for failure messages.
+priv fn cnf_text(cnf: Vec<Vec<i32>>) -> str {
+    let out = ""
+    for clause in cnf {
+        for lit in clause {
+            std.text.push_i64(mut out, lit.to_i64())
+            out.push(" ")
+        }
+        out.push("0; ")
+    }
+    out
+}
+
+/// `SolveResult` has no `Show` derive, so name the verdicts here.
+priv fn result_text(r: SolveResult) -> str {
+    match r {
+        .Sat => "sat",
+        .Unsat => "unsat",
+        .Unknown => "unknown",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (a) SAT models satisfy every input clause
+// ---------------------------------------------------------------------------
+
+test "a sat model satisfies every input clause" (seed: u64, mut random: std.Tape) {
+    let checked: u64 = 0
+    for _ in 0..30 {
+        checked += 1
+        let n = random.pick(5) + 1
+        let m = random.pick(10) + 1
+        let clauses = random_cnf(mut random, n, m)
+        let solver = Solver.new(n)
+        for clause in clauses { solver.add_clause(clause) }
+        if solver.solve() is .Sat {
+            let model = solver.model()
+            if !verify_model_satisfies(n, clauses, model) {
+                std.test.fail_msg("sat model falsifies ${cnf_text(clauses)} (${model.len()} values)")
+            }
+        }
+    }
+    assert checked == 30
+}
+
+// ---------------------------------------------------------------------------
+// (b) the verdict agrees with brute force; learnt clauses are implied
+// ---------------------------------------------------------------------------
+
+test "the verdict equals brute force" (seed: u64, mut random: std.Tape) {
+    let checked: u64 = 0
+    for _ in 0..30 {
+        checked += 1
+        let n = random.pick(5) + 1
+        let m = random.pick(12) + 1
+        let clauses = random_cnf(mut random, n, m)
+        let solver = Solver.new(n)
+        for clause in clauses { solver.add_clause(clause) }
+        let got = solver.solve() is .Sat
+        let want = brute_force(n, clauses)
+        if got != want {
+            std.test.fail_msg("verdict mismatch sat=$got brute=$want for ${cnf_text(clauses)}")
+        }
+    }
+    assert checked == 30
+}
+
+test "every learnt clause is implied by the formula" (seed: u64, mut random: std.Tape) {
+    let checked: u64 = 0
+    for _ in 0..20 {
+        checked += 1
+        let n = random.pick(4) + 1
+        let m = random.pick(8) + 1
+        let clauses = random_cnf(mut random, n, m)
+        let solver = Solver.new(n)
+        for clause in clauses { solver.add_clause(clause) }
+        let _ = solver.solve()
+        // `Solver`'s fields are public, so learnt clauses produced during
+        // the search are observable from this file without touching
+        // solver.blood. Each must be a logical consequence of the input.
+        let bad: Option<Vec<i32>> = .None
+        for c in solver.clauses {
+            if c.learnt && !implied(n, clauses, c.lits) {
+                bad = .Some(c.lits.clone())
+                break
+            }
+        }
+        if bad is .Some(lits) {
+            std.test.fail_msg("non-implied learnt clause ${cnf_text([lits])} from ${cnf_text(clauses)}")
+        }
+    }
+    assert checked == 20
+}
+
+// ---------------------------------------------------------------------------
+// (c) incremental solving agrees with one-shot solving
+// ---------------------------------------------------------------------------
+
+test "incremental re-solve matches one-shot" (seed: u64, mut random: std.Tape) {
+    let unsat_first: u64 = 0
+    let sat_first: u64 = 0
+    for _ in 0..20 {
+        let n = random.pick(4) + 1
+        let m = random.pick(8) + 1
+        let all = random_cnf(mut random, n, m)
+        let split = random.pick(m)
+        let solver = Solver.new(n)
+        for i in 0..split { solver.add_clause(all[i]) }
+        let first = solver.solve()
+        let one_shot = solve_cnf(Cnf { max_var: n, clauses: all.clone() })
+        if first is .Unsat {
+            unsat_first += 1
+            // Monotonicity: clauses only get added, so the full formula is
+            // unsat too. Re-entering `solve` on the same instance after an
+            // Unsat verdict is deliberately not exercised: the solver
+            // leaves the conflicting assignment on the trail and does not
+            // reset to the root level, so that is not part of its contract.
+            assert one_shot is .Unsat
+        } else {
+            sat_first += 1
+            // A finished search leaves decisions on the trail; an
+            // incremental client returns to the root level before
+            // asserting a new clause (root-level assignments are implied
+            // and stay valid).
+            solver.backtrack(0)
+            for i in split..m { solver.add_clause(all[i]) }
+            let incremental = solver.solve()
+            if incremental != one_shot {
+                std.test.fail_msg("incremental ${result_text(incremental)} != one-shot ${result_text(one_shot)} for ${cnf_text(all)}")
+            }
+        }
+    }
+    assert sat_first + unsat_first == 20
+}
+
+// ---------------------------------------------------------------------------
+// Pigeonhole formulas: a deterministic workload for budgets and benches
+// ---------------------------------------------------------------------------
+
+/// Variable of pigeon `p` in hole `h` of a `holes`-wide encoding.
+priv fn php_var(p: u64, h: u64, holes: u64) -> i32 {
+    (p * holes + h + 1).to_i32()
+}
+
+/// PHP(pigeons, holes): every pigeon gets a hole, no pigeon shares a hole.
+/// Unsat whenever `pigeons > holes`.
+priv fn php(pigeons: u64, holes: u64) -> Cnf {
+    let clauses: Vec<Vec<i32>> = []
+    for p in 0..pigeons {
+        let at_least_one: Vec<i32> = []
+        for h in 0..holes { at_least_one.push(php_var(p, h, holes)) }
+        clauses.push(at_least_one)
+        for h1 in 0..holes {
+            for h2 in (h1 + 1)..holes {
+                clauses.push([-php_var(p, h1, holes), -php_var(p, h2, holes)])
+            }
+        }
+    }
+    for h in 0..holes {
+        for p1 in 0..pigeons {
+            for p2 in (p1 + 1)..pigeons {
+                clauses.push([-php_var(p1, h, holes), -php_var(p2, h, holes)])
+            }
+        }
+    }
+    Cnf { max_var: pigeons * holes, clauses }
+}
+
+test "php(3,2) is unsat and php(2,3) is sat" {
+    assert solve_cnf(php(3, 2)) is .Unsat
+    assert solve_cnf(php(2, 3)) is .Sat
+}
+
+// ---------------------------------------------------------------------------
+// @budget: heap-allocation regression baselines
+// ---------------------------------------------------------------------------
+//
+// A runtime budget traps on the allocation that breaks it, so a test
+// wrapper pins the heap cost of a solve. The trap message names only the
+// budget (`heap_budget_exceeded`), so the actual counts below were measured
+// with `std.perf.heap_allocs()` deltas around the same solve (dev build,
+// default test engine):
+//
+//   php(3,2) solve:  55 heap allocations
+//   php(5,4) solve: 276 heap allocations
+//
+// The `@budget`s are generous (roughly 10x) so they catch an
+// order-of-magnitude regression without failing on a small constant
+// change; the tests also cap the measured delta itself at 4x.
+
+@budget(max_heap_allocs: 512)
+priv fn php32_solve_budgeted() -> SolveResult {
+    solve_cnf(php(3, 2))
+}
+
+@budget(max_heap_allocs: 4_096)
+priv fn php54_solve_budgeted() -> SolveResult {
+    solve_cnf(php(5, 4))
+}
+
+test "php(3,2) solve stays within its heap budget" {
+    let before = std.perf.heap_allocs()
+    let res = php32_solve_budgeted()
+    let allocs = std.perf.heap_allocs() - before
+    assert res is .Unsat
+    // Regression cap on the measured baseline (55).
+    assert allocs <= 256
+}
+
+test "php(5,4) solve stays within its heap budget" {
+    let before = std.perf.heap_allocs()
+    let res = php54_solve_budgeted()
+    let allocs = std.perf.heap_allocs() - before
+    assert res is .Unsat
+    // Regression cap on the measured baseline (276).
+    assert allocs <= 1_024
+}
+
+// ---------------------------------------------------------------------------
+// Refinement types used for real: a decision-level bound
+// ---------------------------------------------------------------------------
+
+/// A decision level for small runs: never above 64. Construction with
+/// `Level(n)` checks the rule and traps when it is broken; `Level.check(n)`
+/// answers an `Option` instead.
+priv type Level = u64 where self <= 64
+
+/// Saturating conversion: the `if` guard is what lets the checker prove the
+/// rule for `Level(n)` on that path.
+priv fn level_of(n: u64) -> Level {
+    if n <= 64 { Level(n) } else { Level(64) }
+}
+
+/// The solver's current decision level as a refined `Level`, given a bound
+/// the caller has already enforced.
+priv fn level_within(s: Solver, bound: Level) -> Option<Level> {
+    let limit: u64 = bound
+    let current = s.level()
+    if current <= limit { Level.check(current) } else { .None }
+}
+
+test "the refined Level holds its rule at the boundary" {
+    let top: Level = Level(64)
+    let raw: u64 = top
+    assert raw == 64
+    assert Level.check(65) is .None
+    assert Level.check(0) is .Some(_)
+    assert level_of(1_000) == 64
+    let solver = Solver.new(2)
+    assert level_within(solver, top) is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// Model checking: a 2-variable propagation trail never assigns x and -x
+// ---------------------------------------------------------------------------
+//
+// One machine, two engines. The state records, per variable, whether it was
+// assigned true (`pos` bit) and false (`neg` bit), so an illegal double
+// assignment is representable and the safety invariant `trail_exclusive`
+// can see it. `explore_trail_manually` is a hand-rolled breadth-first
+// search; `verify.spec(...).try_explore(...)` runs the same model through
+// pkg/verify, and `verify.breaks` is the mutation gate: the deliberately
+// buggy model must be caught by the invariant.
+
+@derive(Eq, Hash, Copy)
+pub struct TrailState {
+    pub pos: u8
+    pub neg: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum TrailAct {
+    Assign { var: u8, positive: bool }
+    Clear
+}
+
+@derive(Copy)
+pub struct TrailModel {
+    pub bug: bool
+}
+
+/// The safety invariant: no variable is assigned both ways.
+priv fn trail_exclusive(s: TrailState) -> bool {
+    for var in 0..2u8 {
+        let bit: u8 = 1 << var
+        if s.pos & bit != 0 && s.neg & bit != 0 { return false }
+    }
+    true
+}
+
+impl verify.Model<TrailState, TrailAct> for TrailModel {
+    fn init(_m: Self, mut out: Vec<TrailState>) { out.push(TrailState { pos: 0, neg: 0 }) }
+    fn actions(_m: Self, _s: TrailState, mut out: Vec<TrailAct>) {
+        for var in 0..2u8 {
+            out.push(TrailAct.Assign { var, positive: true })
+            out.push(TrailAct.Assign { var, positive: false })
+        }
+        out.push(TrailAct.Clear)
+    }
+    fn step(m: Self, s: TrailState, a: TrailAct) -> Option<TrailState> {
+        match a {
+            TrailAct.Clear => .Some(TrailState { pos: 0, neg: 0 }),
+            TrailAct.Assign { var, positive } => {
+                let bit: u8 = 1 << var
+                let already = if positive { s.pos & bit != 0 } else { s.neg & bit != 0 }
+                if already { return .None }
+                let other = if positive { s.neg & bit != 0 } else { s.pos & bit != 0 }
+                if other && !m.bug { return .None }
+                if positive {
+                    .Some(TrailState { pos: s.pos | bit, neg: s.neg })
+                } else {
+                    .Some(TrailState { pos: s.pos, neg: s.neg | bit })
+                }
+            }
+        }
+    }
+    fn check(_m: Self, s: TrailState, mut broken: Vec<verify.FailureId>) {
+        if !trail_exclusive(s) {
+            broken.push(verify.FailureId.invariant("exclusive", verify.FailureKind.Custom("both polarities")))
+        }
+    }
+}
+
+impl verify.Named<TrailAct> for TrailModel {
+    fn action_name(_m: Self, a: TrailAct) -> str {
+        match a {
+            TrailAct.Clear => "clear",
+            TrailAct.Assign { var, positive } => if positive { "set_$var" } else { "unset_$var" },
+        }
+    }
+}
+
+/// The verdict of the hand-rolled exhaustive exploration.
+@derive(Copy, Eq)
+pub enum TrailVerdict {
+    Proved
+    Violated { state: TrailState }
+}
+
+/// Hand-rolled BFS over `TrailModel`, sharing only its `actions`/`step`.
+priv fn explore_trail_manually(bug: bool) -> TrailVerdict {
+    let model = TrailModel { bug }
+    let queue: Vec<TrailState> = []
+    let seen: Set<TrailState> = Set.new()
+    let start = TrailState { pos: 0, neg: 0 }
+    let _ = seen.insert(start)
+    queue.push(start)
+    let head: u64 = 0
+    while (head < queue.len()) {
+        let state = queue[head]
+        head += 1
+        if !trail_exclusive(state) { return .Violated { state } }
+        let acts: Vec<TrailAct> = []
+        model.actions(state, mut acts)
+        for act in acts {
+            if model.step(state, act) is .Some(next) {
+                if seen.insert(next) { queue.push(next) }
+            }
+        }
+    }
+    .Proved
+}
+
+test "the hand-rolled explorer proves the sound trail and catches the mutant" {
+    assert explore_trail_manually(false) is .Proved
+    assert explore_trail_manually(true) is .Violated { .. }
+}
+
+test "verify.spec proves the trail model and the mutation gate catches it" {
+    let sound = verify.spec<TrailModel, TrailState, TrailAct>(TrailModel { bug: false }).try_explore(.{ name: "trail" }).verdict
+    assert sound is verify.Proof.Proved { .. }
+    let mutant = verify.spec<TrailModel, TrailState, TrailAct>(TrailModel { bug: true }).try_explore(.{ name: "trail" }).verdict
+    assert mutant is verify.Proof.Violated { .. }
+    verify.breaks("double_assign", mutant, .{}).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark harness: propagation throughput on PHP(5,4)
+// ---------------------------------------------------------------------------
+//
+// `blood bench -k php` builds and runs every public `bench_*` function.
+// `std.perf.Bencher.step()` runs the body for a calibrated number of
+// iterations; the returned value is black-boxed by the harness.
+//
+// PHP(5,4) is a 20-variable, 75-clause unsatisfiable formula: a small but
+// non-trivial CDCL workload for propagation and conflict analysis.
+
+/// Full CDCL solve of PHP(5,4), counting solved instances.
+pub fn bench_php54_solve(mut b: std.perf.Bencher) -> u64 {
+    let solved: u64 = 0
+    while b.step() {
+        if solve_cnf(php(5, 4)) is .Unsat { solved += 1 }
+    }
+    solved
+}
+
+/// Propagation throughput: unit propagations performed over PHP(5,4).
+pub fn bench_php54_propagate(mut b: std.perf.Bencher) -> u64 {
+    let propagated: u64 = 0
+    while b.step() {
+        let cnf = php(5, 4)
+        let solver = Solver.new(cnf.max_var)
+        for clause in cnf.clauses { solver.add_clause(clause) }
+        let _ = solver.solve()
+        propagated += solver.propagations
+    }
+    propagated
+}
