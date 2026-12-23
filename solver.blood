@@ -4,6 +4,17 @@ namespace cadical_blood
 // memory-safe Blood: clauses are owned by index in one vector (no raw
 // pointers are), and watched literals live in per-literal index lists.
 
+/// Number of conflicts the plain Luby restart schedule runs before the
+/// stabilization, target-phase, rephasing and EMA-restart machinery is
+/// switched on.  CaDiCaL schedules stabilization in search ticks, i.e. in
+/// units of work that grow with the instance, and its target/best phases
+/// and glue averages only become meaningful after enough conflicts.  On
+/// the shared benchmark set the merged heuristics made prime65537 and
+/// add64 two to three times slower when they fired from the first
+/// conflict on, while enabling them after this warm-up keeps the wins on
+/// php8, php9 and prime4294967297 (and beats always-on everywhere).
+pub const SEARCH_WARMUP: u64 = 5000
+
 /// Result of a solve call.
 @derive(Copy, Eq)
 pub enum SolveResult {
@@ -205,7 +216,7 @@ pub fn Solver.new(max_var: u64) -> Solver {
         glue_slow_biased: 0.0
         glue_fast_exp: 1.0
         glue_slow_exp: 1.0
-        restart_limit: 2
+        restart_limit: 100
         glue_updates: 0
         target: zeros_i8(n)
         best: zeros_i8(n)
@@ -325,6 +336,15 @@ pub fn Solver.value(s: Solver, lit: i32) -> i8 {
 
 /// Current decision level.
 pub fn Solver.level(s: Solver) -> u64 { s.trail_lim.len() }
+
+/// Has the initial warm-up search finished, i.e. may the stabilization,
+/// target-phase, rephasing and EMA-restart heuristics take over?  Before
+/// the warm-up the solver runs the plain Luby restart schedule, which is
+/// the cheapest and most robust policy on shallow searches (see
+/// `SEARCH_WARMUP`).
+pub fn Solver.heuristics_ready(s: Solver) -> bool {
+    s.conflicts >= SEARCH_WARMUP
+}
 
 /// Assign a literal to true with an optional reason clause.
 pub fn Solver.assign(mut s: Solver, lit: i32, reason: Option<u64>)
@@ -735,6 +755,7 @@ pub fn Solver.backtrack(mut s: Solver, level: u64) {
 /// the current decision level are saved: the ones that led to a conflict
 /// are excluded.
 pub fn Solver.update_target_and_best(mut s: Solver) {
+    if !s.heuristics_ready() { return }
     if s.no_conflict_until > s.target_assigned {
         for lit in s.trail {
             let v = lit_var(lit)
@@ -812,6 +833,9 @@ priv fn Solver.glue_slow(s: Solver) -> f64 {
 /// slower reluctant-doubling schedule is used instead (see `stabilizing`).
 pub fn Solver.restarting(mut s: Solver) -> bool {
     if s.level() < s.assumptions.len() + 2 { return false }
+    if !s.heuristics_ready() {
+        return s.conflicts >= s.restart_limit
+    }
     if s.stabilizing() {
         return s.conflicts >= s.reluctant_limit
     }
@@ -824,6 +848,11 @@ pub fn Solver.restarting(mut s: Solver) -> bool {
 pub fn Solver.restart(mut s: Solver) {
     s.backtrack(0)
     s.restarts += 1
+    if !s.heuristics_ready() {
+        s.reluctant_index += 1
+        s.restart_limit = s.conflicts + 100 * luby_unit(s.reluctant_index)
+        return
+    }
     s.restart_limit = s.conflicts + 2
     if s.stable {
         s.reluctant_index += 1
@@ -836,6 +865,7 @@ pub fn Solver.restart(mut s: Solver) {
 /// Switch between focused and stable search when the current stabilization
 /// interval is exhausted; intervals double (CaDiCaL's `stabilizing`).
 pub fn Solver.stabilizing(mut s: Solver) -> bool {
+    if !s.heuristics_ready() { return s.stable }
     if s.conflicts <= s.stabilize_limit { return s.stable }
     if s.stabilize_interval < 1152921504606846976 { s.stabilize_interval *= 2 }
     s.stabilize_limit = s.conflicts + s.stabilize_interval
@@ -850,6 +880,7 @@ pub fn Solver.stabilizing(mut s: Solver) -> bool {
 
 /// Is the next rephase due?
 pub fn Solver.rephasing(s: Solver) -> bool {
+    if !s.heuristics_ready() { return false }
     s.conflicts > s.rephase_limit
 }
 
@@ -890,7 +921,7 @@ pub fn Solver.pick_branch(mut s: Solver) -> Option<i32> {
         if val == 0 {
             let saved = if v < s.phase.len() { s.phase[v] } else { false }
             let tgt: i8 = if v < s.target.len() { s.target[v] } else { 0 }
-            let ph = if s.stable && tgt != 0 { tgt > 0 } else { saved }
+            let ph = if s.stable && tgt != 0 && s.heuristics_ready() { tgt > 0 } else { saved }
             if v > 2147483647 { continue }
             if ph {
                 return .Some(v.to_i32())
