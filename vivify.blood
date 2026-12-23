@@ -1,0 +1,288 @@
+namespace cadical_blood
+
+// Clause vivification (a simplified, sound subset of CaDiCaL's
+// `vivify.cpp`): for a candidate clause C = l1 ∨ ... ∨ ln, assume the
+// negations ¬l1, ¬l2, ... one at a time and propagate.  When the prefix
+// of assumptions together with ¬li is inconsistent, the formula implies
+// l1 ∨ ... ∨ li, so C can be replaced by that shorter clause.  All work
+// happens at decision level 0 between restarts and leaves the solver at
+// level 0.
+//
+// Proof safety: this port has no proof logging (the solver holds no
+// proof field), so there is nothing to guard here.  If a proof trail is
+// ever added, strengthening must either emit its proof steps or be
+// disabled while a proof is recorded: replacing a clause by an implied
+// shorter one is a RUP step, but it still has to be written down for the
+// proof to stay complete.
+
+/// Counters from one vivification round.
+@derive(Copy)
+pub struct ViviStats {
+    /// Candidate clauses whose literals were tried.
+    pub tried: u64
+    /// Clauses replaced by a strictly shorter implied clause.
+    pub shortened: u64
+    /// Clauses dropped because they were satisfied at the root.
+    pub removed: u64
+    /// Shortened clauses that ended up as unit clauses.
+    pub units: u64
+}
+
+/// Clauses that are the reason of a current assignment: dropping one would
+/// leave a dangling entry in `reasons`.  Same protection `preprocess.blood`
+/// uses, reimplemented here over the public fields.
+priv fn vivi_reason_marks(s: Solver) -> Vec<bool> {
+    let marked: Vec<bool> = []
+    for _ in 0..s.clauses.len() { marked.push(false) }
+    for v in 1..=s.max_var {
+        if v >= s.reasons.len() { break }
+        if s.reasons[v] is .Some(r) {
+            if r < marked.len() { marked[r] = true }
+        }
+    }
+    marked
+}
+
+/// Assume `lit` (which must be unassigned) without touching the saved
+/// phases: `Solver.assign` also records the phase, and vivification
+/// assumptions must not overwrite the phase-saving state of the search.
+priv fn vivi_assign(mut s: Solver, lit: i32) {
+    let var = lit_var(lit)
+    if var < s.vals.len() { s.vals[var] = if lit < 0 { -1 } else { 1 } }
+    if var < s.levels.len() { s.levels[var] = s.trail_lim.len() }
+    if var < s.reasons.len() { s.reasons[var] = .None }
+    s.trail.push(lit)
+}
+
+/// Candidate order: learned clauses first (they are the ones reduction
+/// would otherwise throw away), then shorter clauses, then lower index.
+priv fn vivi_priority(s: Solver, a: u64, b: u64) -> std.Ordering {
+    let la = s.clauses[a].learnt
+    let lb = s.clauses[b].learnt
+    if la != lb { return if la { .Less } else { .Greater } }
+    let na = s.clauses[a].lits.len()
+    let nb = s.clauses[b].lits.len()
+    if na != nb { return if na < nb { .Less } else { .Greater } }
+    if a != b { return if a < b { .Less } else { .Greater } }
+    .Equal
+}
+
+/// Run one bounded vivification round over the live clauses, spending at
+/// most `budget` propagations (0 = no budget limit).  Leaves the solver at
+/// decision level 0; the clause database is compacted when anything was
+/// removed or replaced.
+///
+/// Candidates are clauses with at least three literals that are not the
+/// reason of an assignment.  A clause satisfied at the root is dropped.
+/// Otherwise each literal is visited in order:
+///
+/// * true at the root: the clause is root-satisfied, drop it;
+/// * false at the root or under the assumptions: skip it;
+/// * true under the assumptions: it is implied by the prefix, replace the
+///   clause by `prefix + [lit]`;
+/// * unassigned: assume its negation and propagate; a conflict means the
+///   prefix implies `lit`, so replace the clause by `prefix + [lit]`.
+///
+/// The replacement is installed by marking the old clause garbage and
+/// pushing the new one through `Solver.add_clause` (so watches and units
+/// are handled by the existing code) instead of rewriting the clause in
+/// place.
+@overflow(wrap)
+pub fn Solver.vivify_round(mut s: Solver, budget: u64) -> ViviStats {
+    let stats = ViviStats { tried: 0, shortened: 0, removed: 0, units: 0 }
+    if s.inconsistent { return stats }
+    s.backtrack(0)
+    let protected = vivi_reason_marks(s)
+    let cands: Vec<u64> = []
+    for ci in 0..s.clauses.len() {
+        if s.clauses[ci].garbage { continue }
+        if s.clauses[ci].lits.len() < 3 { continue }
+        if ci < protected.len() && protected[ci] { continue }
+        cands.push(ci)
+    }
+    cands.sort_by({ (a: u64, b: u64) -> std.Ordering => vivi_priority(s, a, b) })
+    let base = s.propagations
+    let dirty = false
+    for ci in cands {
+        if s.inconsistent { break }
+        if budget > 0 && s.propagations - base >= budget { break }
+        if ci >= s.clauses.len() { continue }
+        if s.clauses[ci].garbage { continue }
+        // Work on a copy: the assumption loop mutates the solver.
+        let c_lits = s.clauses[ci].lits.clone()
+        let c_len = c_lits.len()
+        stats.tried += 1
+        let prefix: Vec<i32> = []
+        let new_clause: Vec<i32> = []
+        let found = false
+        let root_sat = false
+        for lit in c_lits {
+            if s.inconsistent { break }
+            if budget > 0 && s.propagations - base >= budget { break }
+            let val = s.value(lit)
+            if val > 0 {
+                if s.level() == 0 {
+                    root_sat = true
+                } else {
+                    for q in prefix { new_clause.push(q) }
+                    new_clause.push(lit)
+                    found = true
+                }
+                break
+            }
+            if val < 0 { continue }
+            // Unassigned: assume the negation and propagate.
+            s.trail_lim.push(s.trail.len())
+            vivi_assign(mut s, -lit)
+            if s.propagate() is .Some(_) {
+                for q in prefix { new_clause.push(q) }
+                new_clause.push(lit)
+                found = true
+                break
+            }
+            prefix.push(lit)
+        }
+        // Always leave the assumption trail, even on a budget stop.
+        s.backtrack(0)
+        if root_sat {
+            s.clauses[ci].garbage = true
+            dirty = true
+            stats.removed += 1
+        } else if found && new_clause.len() < c_len {
+            s.clauses[ci].garbage = true
+            dirty = true
+            stats.shortened += 1
+            if new_clause.len() == 1 { stats.units += 1 }
+            let before = s.trail.len()
+            s.add_clause(new_clause)
+            if s.inconsistent { break }
+            // A unit pushed by add_clause (a one-literal replacement, or a
+            // longer one whose other literals are root-false) has to be
+            // propagated before the next candidate relies on it.
+            if s.trail.len() > before {
+                if s.propagate() is .Some(_) {
+                    s.inconsistent = true
+                    break
+                }
+            }
+        }
+    }
+    if dirty { let _ = s.pp_compact_clauses() }
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Draw a random CNF with `n` variables and `m` clauses of 1..=3 literals.
+priv fn vivi_random_cnf(mut random: std.Tape, n: u64, m: u64) -> Vec<Vec<i32>> {
+    let clauses: Vec<Vec<i32>> = []
+    for _ in 0..m {
+        let clause: Vec<i32> = []
+        let k = random.pick(3) + 1
+        for _ in 0..k {
+            let v = random.pick(n).to_i32() + 1
+            clause.push(if random.pick(2) == 0 { v } else { -v })
+        }
+        clauses.push(clause)
+    }
+    clauses
+}
+
+/// True when at least one literal of `clause` is true under `m`.
+priv fn vivi_clause_ok(m: Vec<i8>, clause: Vec<i32>) -> bool {
+    for lit in clause {
+        let var = lit_var(lit)
+        if var >= 1 && var <= m.len() {
+            if (lit > 0 && m[var - 1] > 0) || (lit < 0 && m[var - 1] < 0) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "vivification shortens a subsumed clause" {
+    // (1 2) makes 2 implied by 1, so (1 2 3) vivifies down to (1 2).
+    let s = Solver.new(3)
+    s.add_clause([1, 2])
+    s.add_clause([1, 2, 3])
+    let stats = s.vivify_round(1000)
+    assert stats.tried >= 1
+    assert stats.shortened >= 1
+    // The long clause was replaced by a copy of (1 2): two live clauses.
+    assert s.clauses.len() == 2
+    let long_gone = true
+    for ci in 0..s.clauses.len() {
+        assert !s.clauses[ci].garbage
+        if s.clauses[ci].lits.len() == 3 { long_gone = false }
+    }
+    assert long_gone
+    assert s.solve() is .Sat
+}
+
+test "vivification removes a clause satisfied at the root" {
+    let s = Solver.new(3)
+    s.add_clause([1, 2, 3])
+    // Root-level assignment making literal 1 true; no reason clause.
+    s.assign(1, .None)
+    let stats = s.vivify_round(1000)
+    assert stats.removed == 1
+    assert stats.shortened == 0
+    assert s.clauses.is_empty()
+}
+
+test "vivification derives a unit from pending root assignments" {
+    // -1 and -2 are assigned but not propagated yet; vivifying (1 2 3)
+    // assumes -3, propagation then runs into the clause and derives 3.
+    let s = Solver.new(3)
+    s.add_clause([1, 2, 3])
+    s.add_clause([-1])
+    s.add_clause([-2])
+    let stats = s.vivify_round(1000)
+    assert stats.units == 1
+    assert stats.shortened == 1
+    assert s.vals[3] == 1
+    assert s.solve() is .Sat
+}
+
+test "vivification skips reason clauses" {
+    let s = Solver.new(3)
+    s.add_clause([1, 2, 3])
+    // Pretend clause 0 is the reason of a root assignment: it must not be
+    // touched (dropping it would dangle the reason entry).
+    s.assign(1, .Some(0))
+    let stats = s.vivify_round(1000)
+    assert stats.tried == 0
+    assert !s.clauses[0].garbage
+}
+
+test "vivification preserves the verdict and models" (seed: u64, mut random: std.Tape) {
+    for _ in 0..30 {
+        let n = random.pick(5) + 1
+        let m = random.pick(12) + 1
+        let clauses = vivi_random_cnf(mut random, n, m)
+        let s = Solver.new(n)
+        for clause in clauses { s.add_clause(clause) }
+        let stats = s.vivify_round(10_000)
+        assert stats.units <= stats.shortened
+        let got = s.solve() is .Sat
+        let want = brute_force(n, clauses)
+        if got != want {
+            std.test.fail_msg("vivification changed the verdict want=$want got=$got")
+        }
+        if got {
+            let model = s.model()
+            for clause in clauses {
+                if !vivi_clause_ok(model, clause) {
+                    std.test.fail_msg("vivified model falsifies an original clause")
+                }
+            }
+        }
+    }
+}

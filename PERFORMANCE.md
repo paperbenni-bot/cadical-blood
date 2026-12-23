@@ -17,6 +17,7 @@ Geomean **~0.71x** of C++ (Blood faster overall). The one sustained loss is
 | Rarest-literal subsumption scan + marked subset test | mult96 14.1 s -> 7.5 s, mult128 37 -> 18.4 s |
 | Blocking literals + local clause slice in propagation | propagate instructions -23% (callgrind), php10_9 -21% |
 | Keep low-glue clauses during reduction (glue <= 4) | add1024 36.5 s -> 11.0 s (209k -> 33k conflicts); subset unchanged; thresholds 2/4/6 equivalent |
+| Vivification during search (`vivify.blood`, 4000-propagation budget every 40k conflicts) | php10_9 5.04 -> 4.06 s (157k -> 113k conflicts), add1024 11.6 -> 11.2 s, prime4294967297 3.8 -> 3.7 s; trade-off phpseq12 28.0 -> 31.4 s. Product of time ratios 0.88; a 2000/20k variant was rejected at 1.06 |
 
 ## Measured and rejected (do not retry without new evidence)
 

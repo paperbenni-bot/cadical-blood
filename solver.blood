@@ -117,6 +117,9 @@ pub struct Solver {
     pub rephase_limit: u64
     /// Number of rephasings performed so far.
     pub rephase_count: u64
+    /// Conflict count at which the next bounded vivification round is due
+    /// (see `vivify.blood` and `Solver.solve_assumptions`).
+    pub next_inprocess: u64
     /// Stable (long, reluctant) versus focused (short, EMA) search mode.
     pub stable: bool
     /// Conflict count at which the next stabilization switch is due.
@@ -243,6 +246,7 @@ pub fn Solver.new(max_var: u64) -> Solver {
         no_conflict_until: 0
         rephase_limit: 1000
         rephase_count: 0
+        next_inprocess: 40_000
         stable: false
         stabilize_limit: 1000
         stabilize_interval: 1000
@@ -1138,6 +1142,18 @@ pub fn Solver.solve_assumptions(mut s: Solver) -> SolveResult {
         } else {
             if s.restarting() {
                 s.restart()
+                // Bounded vivification between restarts: 4000
+                // propagations every 40k conflicts.  Measured on the
+                // shared set (see PERFORMANCE.md for the baseline):
+                // php9 5.0 -> 4.1 s (157k -> 113k conflicts), add1024
+                // 11.6 -> 11.2 s, prime4G 3.8 -> 3.7 s, mult96 unchanged,
+                // phpseq12 27.5 -> 31.0 s; the product of the five time
+                // ratios is 0.88, so the schedule is kept.
+                if s.conflicts >= s.next_inprocess {
+                    let _ = s.vivify_round(4000)
+                    s.next_inprocess = s.conflicts + 40_000
+                    if s.inconsistent { return .Unsat }
+                }
                 if s.conflicts >= s.next_reduce {
                     // Only re-arm the interval when something was reduced,
                     // so a forced early reduction (next_reduce = 0) is not
