@@ -16,8 +16,12 @@ pub enum SolveResult {
 pub struct Clause {
     pub lits: Vec<i32>
     pub learnt: bool
+    /// Number of distinct decision levels in the clause (LBD/glue).
     pub glue: u64
     pub activity: f64
+    /// Set when the clause was discarded by database reduction. Garbage
+    /// clauses are removed from the watch lists and skipped everywhere.
+    pub garbage: bool
 }
 
 /// One CDCL solver instance.
@@ -40,11 +44,19 @@ pub struct Solver {
     pub phase: Vec<bool>
     pub seen: Vec<bool>
     pub var_inc: f64
+    /// VSIDS decision heap: variables ordered by activity (max-heap).
+    pub heap: Vec<u64>
+    /// Position of each variable in `heap` (or `std.u64.MAX` if absent).
+    pub pos: Vec<u64>
     pub inconsistent: bool
     pub conflicts: u64
     pub decisions: u64
     pub restarts: u64
     pub propagations: u64
+    /// Number of clause-database reductions performed so far.
+    pub reductions: u64
+    /// Conflict count at which the next reduction is due.
+    pub next_reduce: u64
 }
 
 priv fn zeros_i8(n: u64) -> Vec<i8> {
@@ -83,322 +95,614 @@ priv fn empty_lists(n: u64) -> Vec<Vec<u64>> {
     v
 }
 
-    /// Create a solver over variables 1..=max_var.
-    pub fn Solver.new(max_var: u64) -> Solver {
-        let n = max_var + 1
-        Solver {
-            max_var
-            clauses: []
-            watches: empty_lists(2 * n + 2)
-            vals: zeros_i8(n)
-            levels: zeros_u64(n)
-            reasons: zeros_reason(n)
-            trail: []
-            trail_lim: []
-            qhead: 0
-            activity: zeros_f64(n)
-            phase: zeros_bool(n)
-            seen: zeros_bool(n)
-            var_inc: 1.0
-            inconsistent: false
-            conflicts: 0
-            decisions: 0
-            restarts: 0
-            propagations: 0
-        }
+/// Heap comparator: higher activity wins, ties go to the smaller variable.
+priv fn heap_above(act_a: f64, a: u64, act_b: f64, b: u64) -> bool {
+    if act_a != act_b { act_a > act_b } else { a < b }
+}
+
+/// Luby restart multiplier for 1-based-ish index `x` (MiniSat formulation):
+/// 1 1 2 1 1 2 4 1 1 2 1 1 2 4 8 ...
+pub fn luby_unit(x: u64) -> u64 {
+    let size: u64 = 1
+    let seq: u64 = 0
+    while size < x + 1 {
+        seq += 1
+        size = 2 * size + 1
     }
-
-    /// Value of a literal under the current assignment (0 unassigned).
-    pub fn Solver.value(s: Solver, lit: i32) -> i8 {
-        let v = s.vals[lit_var(lit)]
-        if lit < 0 { -v } else { v }
+    let xx = x
+    while size - 1 != xx {
+        size = (size - 1) / 2
+        seq -= 1
+        xx = xx % size
     }
+    1 << seq
+}
 
-    /// Current decision level.
-    pub fn Solver.level(s: Solver) -> u64 { s.trail_lim.len() }
-
-    /// Assign a literal to true with an optional reason clause.
-    pub fn Solver.assign(mut s: Solver, lit: i32, reason: Option<u64>) {
-        let var = lit_var(lit)
-        s.vals[var] = if lit < 0 { -1 } else { 1 }
-        s.levels[var] = s.trail_lim.len()
-        s.reasons[var] = reason
-        s.phase[var] = lit > 0
-        s.trail.push(lit)
+/// Create a solver over variables 1..=max_var.
+pub fn Solver.new(max_var: u64) -> Solver {
+    let n = max_var + 1
+    let heap: Vec<u64> = []
+    let pos: Vec<u64> = []
+    for _ in 0..n { pos.push(std.u64.MAX) }
+    for v in 1..=max_var {
+        pos[v] = heap.len()
+        heap.push(v)
     }
+    Solver {
+        max_var
+        clauses: []
+        watches: empty_lists(2 * n + 2)
+        vals: zeros_i8(n)
+        levels: zeros_u64(n)
+        reasons: zeros_reason(n)
+        trail: []
+        trail_lim: []
+        qhead: 0
+        activity: zeros_f64(n)
+        phase: zeros_bool(n)
+        seen: zeros_bool(n)
+        var_inc: 1.0
+        heap
+        pos
+        inconsistent: false
+        conflicts: 0
+        decisions: 0
+        restarts: 0
+        propagations: 0
+        reductions: 0
+        next_reduce: 2000
+    }
+}
 
-    /// Add an original clause (root-level simplification applied).
-    pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
-        let kept: Vec<i32> = []
-        for lit in lits {
-            let v = s.value(lit)
-            if v > 0 { return }
-            if v < 0 { continue }
-            kept.push(lit)
-        }
-        if kept.is_empty() {
-            s.inconsistent = true
-        } else if kept.len() == 1 {
-            let lit = kept[0]
-            s.assign(lit, .None)
+// --- VSIDS heap ---------------------------------------------------------
+
+priv fn Solver.heap_swap(mut s: Solver, i: u64, j: u64) {
+    let a = s.heap[i]
+    let b = s.heap[j]
+    s.heap[i] = b
+    s.heap[j] = a
+    s.pos[a] = j
+    s.pos[b] = i
+}
+
+priv fn Solver.heap_up(mut s: Solver, i: u64) {
+    let idx = i
+    let go = true
+    while go {
+        if idx == 0 {
+            go = false
         } else {
-            let ci = s.clauses.len()
-            s.clauses.push(Clause { lits: kept, learnt: false, glue: 0, activity: 0.0 })
-            let l0 = s.clauses[ci].lits[0]
-            let l1 = s.clauses[ci].lits[1]
-            s.watches[lit_idx(l0)].push(ci)
-            s.watches[lit_idx(l1)].push(ci)
+            let parent = (idx - 1) / 2
+            if heap_above(s.activity[s.heap[idx]], s.heap[idx], s.activity[s.heap[parent]], s.heap[parent]) {
+                s.heap_swap(idx, parent)
+                idx = parent
+            } else {
+                go = false
+            }
         }
     }
+}
 
-    /// Unit propagation; returns the conflicting clause if any.
-    pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
-        while (s.qhead < s.trail.len()) {
-            let lit = s.trail[s.qhead]
-            s.qhead += 1
-            s.propagations += 1
-            let widx = lit_idx(-lit)
-            // Take the list out so the solver can be mutated while we
-            // scan it (Blood forbids aliasing a field we hold a borrow of).
-            let ws = std.mem.take(mut s.watches[widx])
-            let n = ws.len()
-            let i: u64 = 0
-            let j: u64 = 0
-            let conflict: Option<u64> = .None
-            while (i < n) {
-                let ci = ws[i]
-                i += 1
-                // Normalize: keep the false literal at position 1 so the
-                // replacement search can write the new watch there (the
-                // MiniSat invariant).
-                if s.clauses[ci].lits[0] == -lit {
-                    let tmp = s.clauses[ci].lits[0]
-                    s.clauses[ci].lits[0] = s.clauses[ci].lits[1]
-                    s.clauses[ci].lits[1] = tmp
+priv fn Solver.heap_down(mut s: Solver, i: u64) {
+    let idx = i
+    let n = s.heap.len()
+    let go = true
+    while go {
+        let left = 2 * idx + 1
+        if left >= n {
+            go = false
+        } else {
+            let best = left
+            let right = left + 1
+            if right < n {
+                if heap_above(s.activity[s.heap[right]], s.heap[right], s.activity[s.heap[left]], s.heap[left]) {
+                    best = right
                 }
-                let other = s.clauses[ci].lits[0]
-                let other_val = s.value(other)
-                if other_val > 0 {
-                    ws[j] = ci
-                    j += 1
-                    continue
+            }
+            if heap_above(s.activity[s.heap[best]], s.heap[best], s.activity[s.heap[idx]], s.heap[idx]) {
+                s.heap_swap(idx, best)
+                idx = best
+            } else {
+                go = false
+            }
+        }
+    }
+}
+
+/// Insert a variable into the heap if it is not already there.
+pub fn Solver.heap_insert(mut s: Solver, v: u64) {
+    if s.pos[v] != std.u64.MAX { return }
+    let p = s.heap.len()
+    s.pos[v] = p
+    s.heap.push(v)
+    s.heap_up(p)
+}
+
+/// Remove and return the most active variable, if any.
+pub fn Solver.heap_pop(mut s: Solver) -> Option<u64> {
+    if s.heap.is_empty() { return .None }
+    let top = s.heap[0]
+    let last = s.heap[s.heap.len() - 1]
+    s.heap.truncate(s.heap.len() - 1)
+    s.pos[top] = std.u64.MAX
+    if s.heap.len() > 0 {
+        s.heap[0] = last
+        s.pos[last] = 0
+        s.heap_down(0)
+    }
+    .Some(top)
+}
+
+// --- Basic state --------------------------------------------------------
+
+/// Value of a literal under the current assignment (0 unassigned).
+pub fn Solver.value(s: Solver, lit: i32) -> i8 {
+    let v = s.vals[lit_var(lit)]
+    if lit < 0 { -v } else { v }
+}
+
+/// Current decision level.
+pub fn Solver.level(s: Solver) -> u64 { s.trail_lim.len() }
+
+/// Assign a literal to true with an optional reason clause.
+pub fn Solver.assign(mut s: Solver, lit: i32, reason: Option<u64>) {
+    let var = lit_var(lit)
+    s.vals[var] = if lit < 0 { -1 } else { 1 }
+    s.levels[var] = s.trail_lim.len()
+    s.reasons[var] = reason
+    s.phase[var] = lit > 0
+    s.trail.push(lit)
+}
+
+/// Add an original clause (root-level simplification and dedupe applied).
+pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
+    let kept: Vec<i32> = []
+    for lit in lits {
+        let v = s.value(lit)
+        if v > 0 { return }
+        if v < 0 { continue }
+        // Dedupe repeated literals; a clause holding both polarities of
+        // a variable is a tautology and is dropped.
+        let dup = false
+        for q in kept {
+            if q == lit { dup = true }
+            if q == -lit { return }
+        }
+        if !dup { kept.push(lit) }
+    }
+    if kept.is_empty() {
+        s.inconsistent = true
+    } else if kept.len() == 1 {
+        let lit = kept[0]
+        s.assign(lit, .None)
+    } else {
+        let ci = s.clauses.len()
+        s.clauses.push(Clause { lits: kept, learnt: false, glue: 0, activity: 0.0, garbage: false })
+        let l0 = s.clauses[ci].lits[0]
+        let l1 = s.clauses[ci].lits[1]
+        s.watches[lit_idx(l0)].push(ci)
+        s.watches[lit_idx(l1)].push(ci)
+    }
+}
+
+/// Unit propagation; returns the conflicting clause if any.
+pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
+    while (s.qhead < s.trail.len()) {
+        let lit = s.trail[s.qhead]
+        s.qhead += 1
+        s.propagations += 1
+        let widx = lit_idx(-lit)
+        // Take the list out so the solver can be mutated while we
+        // scan it (Blood forbids aliasing a field we hold a borrow of).
+        let ws = std.mem.take(mut s.watches[widx])
+        let n = ws.len()
+        let i: u64 = 0
+        let j: u64 = 0
+        let conflict: Option<u64> = .None
+        while (i < n) {
+            let ci = ws[i]
+            i += 1
+            if s.clauses[ci].garbage { continue }
+            // Normalize: keep the false literal at position 1 so the
+            // replacement search can write the new watch there (the
+            // MiniSat invariant).
+            if s.clauses[ci].lits[0] == -lit {
+                let tmp = s.clauses[ci].lits[0]
+                s.clauses[ci].lits[0] = s.clauses[ci].lits[1]
+                s.clauses[ci].lits[1] = tmp
+            }
+            let other = s.clauses[ci].lits[0]
+            let other_val = s.value(other)
+            if other_val > 0 {
+                ws[j] = ci
+                j += 1
+                continue
+            }
+            let size = s.clauses[ci].lits.len()
+            let k: u64 = 2
+            let replaced = false
+            while (k < size) {
+                let candidate = s.clauses[ci].lits[k]
+                if s.value(candidate) >= 0 {
+                    replaced = true
+                    // Move the replacement literal into the second
+                    // watched position and watch it instead.
+                    s.clauses[ci].lits[k] = s.clauses[ci].lits[1]
+                    s.clauses[ci].lits[1] = candidate
+                    s.watches[lit_idx(candidate)].push(ci)
+                    break
                 }
-                let size = s.clauses[ci].lits.len()
-                let k: u64 = 2
-                let replaced = false
-                while (k < size) {
-                    let candidate = s.clauses[ci].lits[k]
-                    if s.value(candidate) >= 0 {
-                        replaced = true
-                        // Move the replacement literal into the second
-                        // watched position and watch it instead.
-                        s.clauses[ci].lits[k] = s.clauses[ci].lits[1]
-                        s.clauses[ci].lits[1] = candidate
-                        s.watches[lit_idx(candidate)].push(ci)
-                        break
-                    }
-                    k += 1
-                }
-                if replaced { continue }
-                if other_val < 0 {
-                    // Conflict: keep this and all remaining watches.
-                    conflict = .Some(ci)
-                    ws[j] = ci
-                    j += 1
-                    while (i < n) {
+                k += 1
+            }
+            if replaced { continue }
+            if other_val < 0 {
+                // Conflict: keep this and all remaining watches.
+                conflict = .Some(ci)
+                ws[j] = ci
+                j += 1
+                while (i < n) {
+                    if !s.clauses[ws[i]].garbage {
                         ws[j] = ws[i]
-                        i += 1
                         j += 1
                     }
-                } else {
-                    s.assign(other, .Some(ci))
-                    ws[j] = ci
-                    j += 1
+                    i += 1
                 }
+            } else {
+                s.assign(other, .Some(ci))
+                ws[j] = ci
+                j += 1
             }
-            ws.truncate(j)
-            s.watches[widx] = ws
-            if conflict is .Some(_) { return conflict }
         }
-        .None
+        ws.truncate(j)
+        s.watches[widx] = ws
+        if conflict is .Some(_) { return conflict }
     }
+    .None
+}
 
-    /// Bump a variable's activity (VSIDS).
-    pub fn Solver.bump_var(mut s: Solver, var: u64) {
-        s.activity[var] += s.var_inc
-        if s.activity[var] > 1e100 {
-            for v in 1..=s.max_var { s.activity[v] *= 1e-100 }
-            s.var_inc *= 1e-100
+/// Bump a variable's activity (VSIDS) and restore the heap order.
+pub fn Solver.bump_var(mut s: Solver, var: u64) {
+    s.activity[var] += s.var_inc
+    if s.activity[var] > 1e100 {
+        // Rescaling every activity by the same factor preserves the
+        // heap order, so no rebuild is needed.
+        for v in 1..=s.max_var { s.activity[v] *= 1e-100 }
+        s.var_inc *= 1e-100
+    }
+    let p = s.pos[var]
+    if p != std.u64.MAX { s.heap_up(p) }
+}
+
+/// True if `lit` is implied by the reasons of literals already marked in
+/// `seen` (MiniSat ccmin mode 2). Temporarily marked variables are cleared.
+priv fn Solver.lit_redundant(mut s: Solver, lit: i32) -> bool {
+    let stack: Vec<i32> = [lit]
+    let toclear: Vec<u64> = []
+    while stack.len() > 0 {
+        let x = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let vx = lit_var(x)
+        let .Some(r) = s.reasons[vx] else {
+            for v in toclear { s.seen[v] = false }
+            return false
         }
-    }
-
-    /// Conflict analysis (first UIP); returns the learned clause and the
-    /// backtrack level.  The asserting literal is at index 0, the second
-    /// literal has the second-highest level.
-    pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64) {
-        let learnt: Vec<i32> = []
-        learnt.push(0)
-        let path_count: u64 = 0
-        let p: i32 = 0
-        let idx: u64 = s.trail.len()
-        let clause_idx: u64 = confl
-        let done = false
-        while (!done) {
-            let size = s.clauses[clause_idx].lits.len()
-            let k: u64 = 0
-            while (k < size) {
-                let q = s.clauses[clause_idx].lits[k]
-                k += 1
-                // Skip the literal this clause implied (it is at no fixed
-                // position: watches move literals around).
-                if p != 0 && q == p { continue }
-                let var = lit_var(q)
-                if s.seen[var] { continue }
-                if s.levels[var] == 0 { continue }
-                s.seen[var] = true
-                s.bump_var(var)
-                if s.levels[var] >= s.level() {
-                    path_count += 1
-                } else {
-                    learnt.push(q)
-                }
+        let size = s.clauses[r].lits.len()
+        let k: u64 = 0
+        while k < size {
+            let q = s.clauses[r].lits[k]
+            k += 1
+            let v = lit_var(q)
+            if v == vx { continue }
+            if s.seen[v] { continue }
+            if s.levels[v] == 0 { continue }
+            if s.reasons[v] is .Some(_) {
+                s.seen[v] = true
+                toclear.push(v)
+                stack.push(q)
+            } else {
+                for w in toclear { s.seen[w] = false }
+                return false
             }
-            while (idx > 0 && !s.seen[lit_var(s.trail[idx - 1])]) { idx -= 1 }
-            assert idx > 0
-            idx -= 1
-            p = s.trail[idx]
-            let var = lit_var(p)
-            s.seen[var] = false
-            path_count -= 1
-            if path_count == 0 {
+        }
+    }
+    for v in toclear { s.seen[v] = false }
+    true
+}
+
+/// Drop learned literals that are implied by the remaining ones (their
+/// reason clause is subsumed by the current learned set). The clause is
+/// minimized in place.
+priv fn Solver.minimize_learnt(mut s: Solver, mut learnt: Vec<i32>) {
+    let out: u64 = 1
+    let i: u64 = 1
+    while i < learnt.len() {
+        let q = learnt[i]
+        let v = lit_var(q)
+        if s.reasons[v] is .Some(_) && s.lit_redundant(q) {
+            // Redundant: skip it.
+        } else {
+            learnt[out] = q
+            out += 1
+        }
+        i += 1
+    }
+    learnt.truncate(out)
+}
+
+/// Conflict analysis (first UIP); returns the learned clause, the
+/// backtrack level and the glue (number of distinct levels).  The
+/// asserting literal is at index 0, the second literal has the
+/// second-highest level.
+pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
+    let learnt: Vec<i32> = []
+    learnt.push(0)
+    let toclear: Vec<u64> = []
+    let path_count: u64 = 0
+    let p: i32 = 0
+    let idx: u64 = s.trail.len()
+    let clause_idx: u64 = confl
+    let done = false
+    while (!done) {
+        if s.clauses[clause_idx].learnt { s.clauses[clause_idx].activity += 1.0 }
+        let size = s.clauses[clause_idx].lits.len()
+        let k: u64 = 0
+        while (k < size) {
+            let q = s.clauses[clause_idx].lits[k]
+            k += 1
+            // Skip the literal this clause implied (it is at no fixed
+            // position: watches move literals around).
+            if p != 0 && q == p { continue }
+            let var = lit_var(q)
+            if s.seen[var] { continue }
+            if s.levels[var] == 0 { continue }
+            s.seen[var] = true
+            toclear.push(var)
+            s.bump_var(var)
+            if s.levels[var] >= s.level() {
+                path_count += 1
+            } else {
+                learnt.push(q)
+            }
+        }
+        while (idx > 0 && !s.seen[lit_var(s.trail[idx - 1])]) { idx -= 1 }
+        assert idx > 0
+        idx -= 1
+        p = s.trail[idx]
+        let var = lit_var(p)
+        s.seen[var] = false
+        path_count -= 1
+        if path_count == 0 {
+            done = true
+        } else {
+            let .Some(r) = s.reasons[var] else {
+                // A decision literal can only be reached at path_count
+                // 1, handled above.
                 done = true
+                continue
+            }
+            clause_idx = r
+        }
+    }
+    learnt[0] = -p
+    s.minimize_learnt(mut learnt)
+    // Glue: number of distinct decision levels in the clause.
+    let lv: Vec<u64> = []
+    for lit in learnt {
+        let l = s.levels[lit_var(lit)]
+        let dup = false
+        for x in lv { if x == l { dup = true } }
+        if !dup { lv.push(l) }
+    }
+    let glue = lv.len()
+    // Find the backtrack level (second-highest level in learnt).
+    let bt: u64 = 0
+    if learnt.len() > 1 {
+        let max_i: u64 = 1
+        for i in 1..learnt.len() {
+            let l = s.levels[lit_var(learnt[i])]
+            if l > bt {
+                bt = l
+                max_i = i
+            }
+        }
+        let tmp = learnt[1]
+        learnt[1] = learnt[max_i]
+        learnt[max_i] = tmp
+    }
+    // Clear seen flags gathered during analysis and minimization.
+    for v in toclear {
+        s.seen[v] = false
+    }
+    (learnt, bt, glue)
+}
+
+/// Backtrack to the given decision level, returning unassigned
+/// variables to the decision heap.
+pub fn Solver.backtrack(mut s: Solver, level: u64) {
+    if s.level() <= level { return }
+    let lim = s.trail_lim[level]
+    let i = s.trail.len()
+    while (i > lim) {
+        i -= 1
+        let lit = s.trail[i]
+        let var = lit_var(lit)
+        s.vals[var] = 0
+        s.reasons[var] = .None
+        s.heap_insert(var)
+    }
+    s.trail.truncate(lim)
+    s.qhead = lim
+    s.trail_lim.truncate(level)
+}
+
+/// Learn a clause and assign its asserting literal.
+pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64, glue: u64) {
+    s.backtrack(bt)
+    let ci = s.clauses.len()
+    if learnt.len() == 1 {
+        let unit = learnt[0]
+        s.assign(unit, .None)
+    } else {
+        s.clauses.push(Clause { lits: learnt, learnt: true, glue, activity: 0.0, garbage: false })
+        let l0 = s.clauses[ci].lits[0]
+        let l1 = s.clauses[ci].lits[1]
+        s.watches[lit_idx(l0)].push(ci)
+        s.watches[lit_idx(l1)].push(ci)
+        s.assign(l0, .Some(ci))
+    }
+    s.var_inc /= 0.95
+}
+
+/// Pick the next decision literal, if any (VSIDS heap + phase saving).
+pub fn Solver.pick_branch(mut s: Solver) -> Option<i32> {
+    let go = true
+    while go {
+        let v = s.heap_pop() ?? 0
+        if v == 0 { return .None }
+        if s.vals[v] == 0 {
+            if s.phase[v] {
+                return .Some(v.to_i32())
             } else {
-                let .Some(r) = s.reasons[var] else {
-                    // A decision literal can only be reached at path_count
-                    // 1, handled above.
-                    done = true
-                    continue
-                }
-                clause_idx = r
+                return .Some(-v.to_i32())
             }
         }
-        learnt[0] = -p
-        // Find the backtrack level (second-highest level in learnt).
-        let bt: u64 = 0
-        if learnt.len() > 1 {
-            let max_i: u64 = 1
-            for i in 1..learnt.len() {
-                let l = s.levels[lit_var(learnt[i])]
-                if l > bt {
-                    bt = l
-                    max_i = i
-                }
-            }
-            let tmp = learnt[1]
-            learnt[1] = learnt[max_i]
-            learnt[max_i] = tmp
-        }
-        // Clear seen flags of learned literals.
-        for lit in learnt {
-            s.seen[lit_var(lit)] = false
-        }
-        (learnt, bt)
     }
+    .None
+}
 
-    /// Backtrack to the given decision level.
-    pub fn Solver.backtrack(mut s: Solver, level: u64) {
-        if s.level() <= level { return }
-        let lim = s.trail_lim[level]
-        let i = s.trail.len()
-        while (i > lim) {
-            i -= 1
-            let lit = s.trail[i]
-            let var = lit_var(lit)
-            s.vals[var] = 0
-            s.reasons[var] = .None
-        }
-        s.trail.truncate(lim)
-        s.qhead = lim
-        s.trail_lim.truncate(level)
+// --- Clause database reduction -----------------------------------------
+
+/// Sort priority: lower glue first, then higher activity, then lower index.
+priv fn clause_priority(s: Solver, a: u64, b: u64) -> std.Ordering {
+    let ga = s.clauses[a].glue
+    let gb = s.clauses[b].glue
+    if ga != gb { return if ga < gb { .Less } else { .Greater } }
+    let aa = s.clauses[a].activity
+    let ab = s.clauses[b].activity
+    if aa != ab { return if aa > ab { .Less } else { .Greater } }
+    if a != b { return if a < b { .Less } else { .Greater } }
+    .Equal
+}
+
+/// Discard the worse half of the learned clauses (by glue, then
+/// activity) and compact the clause database. Irredundant clauses are
+/// never touched; a learned clause that is still a reason for an
+/// assignment is kept. Watch lists and reasons are remapped to the new
+/// clause indices.
+pub fn Solver.reduce_db(mut s: Solver) {
+    let protected = zeros_bool(s.clauses.len())
+    for v in 1..=s.max_var {
+        if s.reasons[v] is .Some(r) { protected[r] = true }
     }
-
-    /// Learn a clause and assign its asserting literal.
-    pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64) {
-        s.backtrack(bt)
-        let glue = learnt.len()
-        let ci = s.clauses.len()
-        if learnt.len() == 1 {
-            let unit = learnt[0]
-            s.assign(unit, .None)
+    let idxs: Vec<u64> = []
+    for ci in 0..s.clauses.len() {
+        if s.clauses[ci].learnt && !s.clauses[ci].garbage { idxs.push(ci) }
+    }
+    let n = idxs.len()
+    if n < 2 { return }
+    idxs.sort_by({ (a: u64, b: u64) -> std.Ordering => clause_priority(s, a, b) })
+    let half = n / 2
+    let k = half
+    while k < n {
+        let ci = idxs[k]
+        if !protected[ci] { s.clauses[ci].garbage = true }
+        k += 1
+    }
+    // Compact the clause vector. Popping from the end avoids copying
+    // clauses; `fresh` is in reverse order, so it is popped back into
+    // order. `rev` records each survivor's position in `fresh`.
+    let old_len = s.clauses.len()
+    let rev = zeros_u64(old_len)
+    let fresh: Vec<Clause> = []
+    while s.clauses.len() > 0 {
+        let last = s.clauses.len() - 1
+        let c = s.clauses.pop() catch { NotFound {} => break }
+        if c.garbage {
+            rev[last] = std.u64.MAX
         } else {
-            s.clauses.push(Clause { lits: learnt, learnt: true, glue, activity: 0.0 })
-            let l0 = s.clauses[ci].lits[0]
-            let l1 = s.clauses[ci].lits[1]
-            s.watches[lit_idx(l0)].push(ci)
-            s.watches[lit_idx(l1)].push(ci)
-            s.assign(l0, .Some(ci))
+            rev[last] = fresh.len()
+            fresh.push(c)
         }
-        s.var_inc /= 0.95
     }
-
-    /// Pick the next decision literal, if any.
-    pub fn Solver.pick_branch(s: Solver) -> Option<i32> {
-        let best: u64 = 0
-        let best_act: f64 = -1.0
-        for v in 1..=s.max_var {
-            if s.vals[v] == 0 && s.activity[v] > best_act {
-                best = v
-                best_act = s.activity[v]
-            }
-        }
-        if best == 0 {
-            .None
-        } else if s.phase[best] {
-            .Some(best.to_i32())
+    let total = fresh.len()
+    let remap = zeros_u64(old_len)
+    for old in 0..old_len {
+        if rev[old] == std.u64.MAX {
+            remap[old] = std.u64.MAX
         } else {
-            .Some(-best.to_i32())
+            remap[old] = total - 1 - rev[old]
         }
     }
+    let ordered: Vec<Clause> = []
+    while fresh.len() > 0 {
+        let c = fresh.pop() catch { NotFound {} => break }
+        ordered.push(c)
+    }
+    s.clauses = ordered
+    // Rewrite watch lists (also drops the garbage entries) and reasons.
+    let w: u64 = 0
+    while w < s.watches.len() {
+        let ws = std.mem.take(mut s.watches[w])
+        let kept: Vec<u64> = []
+        for ci in ws {
+            let r = remap[ci]
+            if r != std.u64.MAX { kept.push(r) }
+        }
+        s.watches[w] = kept
+        w += 1
+    }
+    for v in 1..=s.max_var {
+        if s.reasons[v] is .Some(r) { s.reasons[v] = .Some(remap[r]) }
+    }
+    s.reductions += 1
+}
 
-    /// Solve the formula (CDCL with restarts).
-    pub fn Solver.solve(mut s: Solver) -> SolveResult {
-        if s.inconsistent { return .Unsat }
-        if s.propagate() is .Some(_) { return .Unsat }
-        let conflicts_since_restart: u64 = 0
-        let restart_limit: u64 = 100
-        while (true) {
-            let confl = s.propagate()
-            if confl is .Some(ci) {
-                s.conflicts += 1
-                conflicts_since_restart += 1
-                if s.level() == 0 { return .Unsat }
-                let (learnt, bt) = s.analyze(ci)
-                s.learn(learnt, bt)
+/// Solve the formula (CDCL with Luby restarts and database reduction).
+pub fn Solver.solve(mut s: Solver) -> SolveResult {
+    if s.inconsistent { return .Unsat }
+    if s.propagate() is .Some(_) { return .Unsat }
+    let conflicts_since_restart: u64 = 0
+    let restart_index: u64 = 0
+    let restart_limit: u64 = 100 * luby_unit(restart_index)
+    while (true) {
+        let confl = s.propagate()
+        if confl is .Some(ci) {
+            s.conflicts += 1
+            conflicts_since_restart += 1
+            if s.level() == 0 { return .Unsat }
+            let (learnt, bt, glue) = s.analyze(ci)
+            s.learn(learnt, bt, glue)
+        } else {
+            if conflicts_since_restart >= restart_limit {
+                s.backtrack(0)
+                conflicts_since_restart = 0
+                s.restarts += 1
+                restart_index += 1
+                restart_limit = 100 * luby_unit(restart_index)
+                if s.conflicts >= s.next_reduce {
+                    s.reduce_db()
+                    s.next_reduce = s.conflicts + 2000
+                }
+            }
+            let branch = s.pick_branch()
+            if branch is .Some(lit) {
+                s.trail_lim.push(s.trail.len())
+                s.assign(lit, .None)
+                s.decisions += 1
             } else {
-                if conflicts_since_restart >= restart_limit {
-                    s.backtrack(0)
-                    conflicts_since_restart = 0
-                    s.restarts += 1
-                }
-                let branch = s.pick_branch()
-                if branch is .Some(lit) {
-                    s.trail_lim.push(s.trail.len())
-                    s.assign(lit, .None)
-                    s.decisions += 1
-                } else {
-                    return .Sat
-                }
+                return .Sat
             }
         }
-        .Unknown
     }
+    .Unknown
+}
 
-    /// Current model: value of each variable (for SAT results).
-    pub fn Solver.model(s: Solver) -> Vec<i8> {
-        let m: Vec<i8> = []
-        for v in 1..=s.max_var { m.push(s.vals[v]) }
-        m
-    }
+/// Current model: value of each variable (for SAT results).
+pub fn Solver.model(s: Solver) -> Vec<i8> {
+    let m: Vec<i8> = []
+    for v in 1..=s.max_var { m.push(s.vals[v]) }
+    m
+}
 
 /// Brute-force satisfiability for tiny formulas (test oracle).
 pub fn brute_force(max_var: u64, clauses: Vec<Vec<i32>>) -> bool {
@@ -489,7 +793,7 @@ test "agrees with brute force on random small formulas" (seed: u64, mut random: 
             clauses.push(clause)
         }
         let solver = Solver.new(n)
-        for clause in clauses { solver.add_clause(clause.clone()) }
+        for clause in clauses { solver.add_clause(clause) }
         let got = solver.solve() is .Sat
         let want = brute_force(n, clauses)
         if got != want {
@@ -502,6 +806,21 @@ test "agrees with brute force on random small formulas" (seed: u64, mut random: 
                 msg.push("0; ")
             }
             std.test.fail_msg(msg)
+        }
+        // A SAT answer must come with a model satisfying every clause.
+        if got {
+            let model = solver.model()
+            for clause in clauses {
+                let sat = false
+                for lit in clause {
+                    let truth = model[lit_var(lit) - 1] > 0
+                    if (lit > 0) == truth {
+                        sat = true
+                        break
+                    }
+                }
+                assert sat
+            }
         }
     }
 }
@@ -517,4 +836,153 @@ test "regression: satisfiable mixed formula" {
     assert brute_force(4, [[2, 1, -2], [4, -2], [-2], [4, -1, 4], [2, -1], [-1, 2]])
     let res = solver.solve()
     assert res is .Sat
+}
+
+test "vsids heap pops by activity with tie-break" {
+    let s = Solver.new(5)
+    s.bump_var(3)
+    s.bump_var(3)
+    s.bump_var(2)
+    s.bump_var(5)
+    let order: Vec<u64> = []
+    let go = true
+    while go {
+        if s.pick_branch() is .Some(lit) {
+            order.push(lit_var(lit))
+        } else {
+            go = false
+        }
+    }
+    assert order.len() == 5
+    // Activity first (3 highest, then the 2/5 tie), index breaks ties.
+    assert order[0] == 3
+    assert order[1] == 2
+    assert order[2] == 5
+    assert order[3] == 1
+    assert order[4] == 4
+}
+
+test "luby restart sequence" {
+    assert luby_unit(0) == 1
+    assert luby_unit(1) == 1
+    assert luby_unit(2) == 2
+    assert luby_unit(3) == 1
+    assert luby_unit(4) == 1
+    assert luby_unit(5) == 2
+    assert luby_unit(6) == 4
+    assert luby_unit(7) == 1
+}
+
+test "reduction keeps irredundant clauses" {
+    let s = Solver.new(4)
+    s.add_clause([1, 2])
+    s.add_clause([-1, 3])
+    s.add_clause([-3, 4])
+    let n_orig = s.clauses.len()
+    assert n_orig == 3
+    // Fabricate learned clauses with different glue, and watch two of
+    // them so the watch-list cleanup is exercised too.
+    s.clauses.push(Clause { lits: [1, -2], learnt: true, glue: 5, activity: 0.0, garbage: false })
+    s.clauses.push(Clause { lits: [2, -3], learnt: true, glue: 2, activity: 1.0, garbage: false })
+    s.clauses.push(Clause { lits: [3, 4], learnt: true, glue: 4, activity: 0.5, garbage: false })
+    s.clauses.push(Clause { lits: [-1, -4], learnt: true, glue: 1, activity: 0.0, garbage: false })
+    // The glue-1 clause is a reason: it must survive even though it
+    // would otherwise be at risk, and its index must be remapped.
+    s.assign(4, .Some(n_orig + 3))
+    s.watches[lit_idx(1)].push(n_orig)
+    s.watches[lit_idx(-2)].push(n_orig)
+    s.reduce_db()
+    assert s.reductions == 1
+    // 3 originals + the best half of the learnt clauses (glue 1 and 2).
+    assert s.clauses.len() == 5
+    let n_irr: u64 = 0
+    for ci in 0..s.clauses.len() {
+        assert !s.clauses[ci].garbage
+        if !s.clauses[ci].learnt { n_irr += 1 }
+    }
+    assert n_irr == 3
+    // Originals keep their indices; survivors keep their relative order.
+    assert s.clauses[0].lits[0] == 1
+    assert s.clauses[0].lits[1] == 2
+    assert s.clauses[3].glue == 2
+    assert s.clauses[4].glue == 1
+    // The reason was remapped from clause 6 to clause 4.
+    assert s.reasons[4] is .Some(4)
+    // The garbage clause is gone from the watch lists.
+    assert s.watches[lit_idx(1)].len() == 1
+    assert s.watches[lit_idx(-2)].is_empty()
+}
+
+test "minimization removes redundant literal" {
+    let s = Solver.new(3)
+    // Learned set {1, 3}: 3 was implied by (¬1 ∨ 3), so 3 is redundant.
+    s.add_clause([-1, 3])
+    s.trail_lim.push(0)
+    s.assign(1, .None)
+    s.assign(3, .Some(0))
+    s.seen[1] = true
+    s.seen[3] = true
+    let learnt: Vec<i32> = [1, 3]
+    s.minimize_learnt(mut learnt)
+    assert learnt.len() == 1
+    assert learnt[0] == 1
+    // The model after solving still satisfies the formula.
+    let solver = Solver.new(3)
+    solver.add_clause([1, 3])
+    solver.add_clause([-1, 3])
+    solver.add_clause([-3, 1])
+    assert solver.solve() is .Sat
+    let model = solver.model()
+    assert model[0] > 0 || model[2] > 0
+    assert model[0] < 0 || model[2] > 0
+    assert model[2] < 0 || model[0] > 0
+}
+
+test "duplicate literals are deduped" {
+    let s = Solver.new(2)
+    s.add_clause([1, 1, 2])
+    assert s.clauses.len() == 1
+    assert s.clauses[0].lits.len() == 2
+    // Each watched literal appears exactly once in its watch list.
+    assert s.watches[lit_idx(1)].len() == 1
+    assert s.watches[lit_idx(2)].len() == 1
+    // A duplicated unit collapses to a unit clause.
+    let t = Solver.new(1)
+    t.add_clause([1, 1])
+    assert t.clauses.is_empty()
+    assert t.trail.len() == 1
+    assert t.solve() is .Sat
+    // A tautology (both polarities) is dropped entirely.
+    let u = Solver.new(2)
+    u.add_clause([1, -1, 2])
+    assert u.clauses.is_empty()
+}
+
+test "stress: pigeonhole 7 into 6 is unsat" {
+    let n_p: u64 = 7
+    let n_h: u64 = 6
+    let solver = Solver.new(n_p * n_h)
+    // Force a reduction on the first restart so the integration path
+    // (restart -> backtrack -> reduce -> keep solving) is exercised.
+    solver.next_reduce = 0
+    for i in 0..n_p {
+        let at_least: Vec<i32> = []
+        for h in 0..n_h { at_least.push((i * n_h + h + 1).to_i32()) }
+        solver.add_clause(at_least)
+        for h1 in 0..n_h {
+            for h2 in h1 + 1..n_h {
+                solver.add_clause([-((i * n_h + h1 + 1).to_i32()), -((i * n_h + h2 + 1).to_i32())])
+            }
+        }
+    }
+    for h in 0..n_h {
+        for i1 in 0..n_p {
+            for i2 in i1 + 1..n_p {
+                solver.add_clause([-((i1 * n_h + h + 1).to_i32()), -((i2 * n_h + h + 1).to_i32())])
+            }
+        }
+    }
+    assert solver.solve() is .Unsat
+    assert solver.restarts > 0
+    assert solver.reductions > 0
 }
