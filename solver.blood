@@ -33,6 +33,13 @@ pub struct Clause {
     /// Set when the clause was discarded by database reduction. Garbage
     /// clauses are removed from the watch lists and skipped everywhere.
     pub garbage: bool
+    /// Cached watched literals: mirrors of `lits[0]`/`lits[1]` after every
+    /// propagation that touched the clause.  Propagation only ever swaps
+    /// literals, never drops one, so even a stale pair still names
+    /// literals of this clause: a true entry is always a sound blocking
+    /// literal and the clause can be skipped without reading `lits`.
+    pub w0: i32 = 0
+    pub w1: i32 = 0
 }
 
 /// A variable eliminated by preprocessing, with the clauses that
@@ -397,7 +404,7 @@ pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
         let l0 = if kept.len() > 0 { kept[0] } else { 0 }
         let l1 = if kept.len() > 1 { kept[1] } else { 0 }
         let ci = s.clauses.len()
-        s.clauses.push(Clause { lits: kept, learnt: false, glue: 0, activity: 0.0, garbage: false })
+        s.clauses.push(Clause { lits: kept, learnt: false, glue: 0, activity: 0.0, garbage: false, w0: l0, w1: l1 })
         let w0 = lit_idx(l0)
         let w1 = lit_idx(l1)
         if w0 < s.watches.len() { s.watches[w0].push(ci) }
@@ -408,6 +415,12 @@ pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
 /// Unit propagation; returns the conflicting clause if any.
 @overflow(wrap)
 pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
+    // Move the clause database out for the scan: the local vector's header
+    // stays in registers, and since propagation only mutates the watch
+    // lists and the trail, `s` stays free while `clauses` is used.  It is
+    // restored on every exit path.
+    let clauses_owned = std.mem.take(mut s.clauses)
+    let clauses: [Clause] = clauses_owned.view_of_mut()
     while (s.qhead < s.trail.len()) {
         let lit = s.trail[s.qhead]
         s.qhead += 1
@@ -415,7 +428,10 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
         let widx = lit_idx(-lit)
         // Take the list out so the solver can be mutated while we scan
         // it (Blood forbids aliasing a field we hold a borrow of).
-        if widx >= s.watches.len() { return .None }
+        if widx >= s.watches.len() {
+            s.clauses = clauses_owned
+            return .None
+        }
         let ws = std.mem.take(mut s.watches[widx])
         // Compaction target: the buffer of the previous propagated
         // literal, reused so this loop never allocates.  Iterating with
@@ -427,17 +443,25 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
         for w in ws {
             let ci = w
             // Defensive: watch entries always name live clauses.
-            if ci >= s.clauses.len() { continue }
+            if ci >= clauses.len() { continue }
             if conflict is .Some(_) {
-                if !s.clauses[ci].garbage { kept.push(ci) }
+                if !clauses[ci].garbage { kept.push(ci) }
                 continue
             }
-            if s.clauses[ci].garbage { continue }
-            // A stored clause always has at least two literals.
-            if s.clauses[ci].lits.len() < 2 { continue }
+            if clauses[ci].garbage { continue }
+            // Blocking literal: the cached other watch.  If it is already
+            // true the clause is satisfied and nothing else is touched.
+            let o = if clauses[ci].w0 == -lit { clauses[ci].w1 } else { clauses[ci].w0 }
+            let o_var = lit_var(o)
+            let o_raw: i8 = if o_var < s.vals.len() { s.vals[o_var] } else { 0 }
+            let o_val = (o_raw.to_i32()) * o
+            if o_val > 0 {
+                kept.push(ci)
+                continue
+            }
             // Work through a mutable slice: its length cannot change, so
             // the checker keeps proving `lits[i]` even across writes.
-            let lits: [i32] = s.clauses[ci].lits.view_of_mut()
+            let lits: [i32] = clauses[ci].lits.view_of_mut()
             if lits.len() < 2 { continue }
             // Normalize: keep the false literal at position 1 so the
             // replacement search can write the new watch there (the
@@ -446,11 +470,19 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
                 let tmp = lits[0]
                 lits[0] = lits[1]
                 lits[1] = tmp
+                clauses[ci].w0 = lits[0]
+                clauses[ci].w1 = lits[1]
             }
             let other = lits[0]
-            let other_var = lit_var(other)
-            let other_raw: i8 = if other_var < s.vals.len() { s.vals[other_var] } else { 0 }
-            let other_val = if other < 0 { -other_raw } else { other_raw }
+            // When the cached pair was exact, `other` is the literal the
+            // fast path already evaluated; otherwise look it up again.
+            let other_val = if other == o {
+                o_val
+            } else {
+                let other_var = lit_var(other)
+                let other_raw: i8 = if other_var < s.vals.len() { s.vals[other_var] } else { 0 }
+                (other_raw.to_i32()) * other
+            }
             if other_val > 0 {
                 kept.push(ci)
                 continue
@@ -461,12 +493,13 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
                 let candidate = lits[k]
                 let cand_var = lit_var(candidate)
                 let cand_raw: i8 = if cand_var < s.vals.len() { s.vals[cand_var] } else { 0 }
-                if (if candidate < 0 { -cand_raw } else { cand_raw }) >= 0 {
+                if (cand_raw.to_i32()) * candidate >= 0 {
                     replaced = true
                     // Move the replacement literal into the second
                     // watched position and watch it instead.
                     lits[k] = lits[1]
                     lits[1] = candidate
+                    clauses[ci].w1 = candidate
                     let wi = lit_idx(candidate)
                     if wi < s.watches.len() { s.watches[wi].push(ci) }
                     break
@@ -490,9 +523,11 @@ pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
         if conflict is .Some(_) {
             // The trail before the current decision level was conflict-free.
             s.no_conflict_until = if s.level() > 0 { s.trail_lim[s.level() - 1] } else { 0 }
+            s.clauses = clauses_owned
             return conflict
         }
     }
+    s.clauses = clauses_owned
     s.no_conflict_until = s.trail.len()
     .None
 }
@@ -799,7 +834,7 @@ pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64, glue: u64) {
         // database, so no clause indexing is needed afterwards.
         let l0 = if learnt.len() > 0 { learnt[0] } else { 0 }
         let l1 = if learnt.len() > 1 { learnt[1] } else { 0 }
-        s.clauses.push(Clause { lits: learnt, learnt: true, glue, activity: 0.0, garbage: false })
+        s.clauses.push(Clause { lits: learnt, learnt: true, glue, activity: 0.0, garbage: false, w0: l0, w1: l1 })
         let w0 = lit_idx(l0)
         let w1 = lit_idx(l1)
         if w0 < s.watches.len() { s.watches[w0].push(ci) }
