@@ -297,13 +297,11 @@ pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
         if v > 0 { return }
         if v < 0 { continue }
         // Dedupe repeated literals; a clause holding both polarities of
-        // a variable is a tautology and is dropped.
-        let dup = false
-        for q in kept {
-            if q == lit { dup = true }
-            if q == -lit { return }
-        }
-        if !dup { kept.push(lit) }
+        // a variable is a tautology and is dropped.  The scans vectorize
+        // for long clauses (see simd_scan.blood) and fall back to the
+        // scalar loop below the measured crossover.
+        if find_i32(kept, -lit) is .Some(_) { return }
+        if find_i32(kept, lit) is .None { kept.push(lit) }
     }
     if kept.is_empty() {
         s.inconsistent = true

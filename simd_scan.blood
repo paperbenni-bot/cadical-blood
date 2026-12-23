@@ -1,0 +1,365 @@
+namespace cadical_blood
+
+// SIMD scans over literal arrays (`[i32]`), with scalar references,
+// tests and benchmarks. `Solver.add_clause` dedupes a clause in O(n^2)
+// (one compare per kept literal) and clause minimisation / tautology
+// checks do the same pair scans; eight `i32` lanes per `simd<i32, 8>`
+// compare plus one `boolx8.bitmask` read replace eight scalar compares
+// and branches per step.
+//
+// Measured and rejected: DIMACS byte scanning. On a 14 MB CNF fixture
+// (60,000 blocks of 8 clauses) a `u8x32` block-mask tokenizer was 15.6 ms
+// against 13.5 ms for the scalar byte loop (0.86x without clause
+// allocation), and the full parse 43.7 ms against 38.7 ms (0.89x);
+// core.blood's `lines`+`split` parser took 113.6 ms. DIMACS tokens are
+// ~7 bytes, so a 32-byte block rarely pays for itself, and digit parsing
+// (not whitespace scanning) dominates. The closest losing candidate is
+// therefore the parser; the i32 scans below win by 1.4x-8x.
+//
+// Shape note (x86-64-v3): `simd<i32, 8>` is one AVX2 register and
+// `boolx8.bitmask` one `vpmovmskb`, so no shape here splits into two
+// registers (the perf guide prefers two `u8x32` over one `u8x64` for
+// exactly that reason).
+
+/// The shortest array the SIMD scans take: below it the 8-lane load,
+/// splat and mask setup costs more than the scalar compares it replaces
+/// (measured: 8 literals 0.37x, 16 literals 0.75x, 24 literals 1.10x,
+/// 40 literals 1.61x).
+pub const SIMD_I32_MIN: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// Scalar references
+// ---------------------------------------------------------------------------
+
+/// First index of `needle` in `xs`, scanning from 0. The reference the SIMD
+/// [[find_i32]] is tested and benchmarked against.
+priv fn find_i32_scalar(xs: [i32], needle: i32) -> Option<u64> {
+    for i in 0..xs.len {
+        if xs[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// Number of entries equal to `needle`. Reference for [[count_i32]].
+priv fn count_i32_scalar(xs: [i32], needle: i32) -> u64 {
+    let n: u64 = 0
+    for x in xs {
+        if x == needle { n += 1 }
+    }
+    n
+}
+
+/// True if some entry is zero. Reference for [[any_zero_i32]].
+priv fn any_zero_i32_scalar(xs: [i32]) -> bool {
+    for x in xs {
+        if x == 0 { return true }
+    }
+    false
+}
+
+/// First index holding `needle` or `-needle`. Reference for
+/// [[find_i32_either]].
+priv fn find_i32_either_scalar(xs: [i32], needle: i32) -> Option<u64> {
+    for i in 0..xs.len {
+        if xs[i] == needle || xs[i] == -needle { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// SIMD scans: eight i32 lanes per step, scalar tail, scalar short-array path
+// ---------------------------------------------------------------------------
+
+/// First index of `needle` in `xs`. Same result as [[find_i32_scalar]].
+pub fn find_i32(xs: [i32], needle: i32) -> Option<u64> {
+    if xs.len < SIMD_I32_MIN { return find_i32_scalar(xs, needle) }
+    let i: u64 = 0
+    while i + 8 <= xs.len {
+        let v: simd<i32, 8> = std.simd.i32x8.load_slice(xs, i)
+        let m: u32 = (v == needle).bitmask()
+        if m != 0 { return .Some(i + m.trailing_zeros().to_u64()) }
+        i += 8
+    }
+    while i < xs.len {
+        if xs[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Number of entries equal to `needle`, eight lanes per step plus a scalar
+/// tail.
+pub fn count_i32(xs: [i32], needle: i32) -> u64 {
+    if xs.len < SIMD_I32_MIN { return count_i32_scalar(xs, needle) }
+    let i: u64 = 0
+    let n: u64 = 0
+    while i + 8 <= xs.len {
+        let v: simd<i32, 8> = std.simd.i32x8.load_slice(xs, i)
+        let m: u32 = (v == needle).bitmask()
+        n += m.popcount().to_u64()
+        i += 8
+    }
+    while i < xs.len {
+        if xs[i] == needle { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// True if any entry is zero: one compare against a zero splat per eight
+/// lanes, then `boolx8.any`.
+pub fn any_zero_i32(xs: [i32]) -> bool {
+    if xs.len < SIMD_I32_MIN { return any_zero_i32_scalar(xs) }
+    let i: u64 = 0
+    while i + 8 <= xs.len {
+        let v: simd<i32, 8> = std.simd.i32x8.load_slice(xs, i)
+        if (v == 0).any() { return true }
+        i += 8
+    }
+    while i < xs.len {
+        if xs[i] == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+/// First index holding `needle` or `-needle` (a clause tautology check):
+/// two lane compares per eight entries, ORed into one mask.
+pub fn find_i32_either(xs: [i32], needle: i32) -> Option<u64> {
+    if xs.len < SIMD_I32_MIN { return find_i32_either_scalar(xs, needle) }
+    let i: u64 = 0
+    while i + 8 <= xs.len {
+        let v: simd<i32, 8> = std.simd.i32x8.load_slice(xs, i)
+        let m: u32 = ((v == needle) | (v == -needle)).bitmask()
+        if m != 0 { return .Some(i + m.trailing_zeros().to_u64()) }
+        i += 8
+    }
+    while i < xs.len {
+        if xs[i] == needle || xs[i] == -needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests: fixed edge cases around the 8-lane step and the 24-literal SIMD
+// threshold, then seeded random differential tests against the references.
+// ---------------------------------------------------------------------------
+
+test "find_i32 handles lengths around the lane width" {
+    let empty: Vec<i32> = []
+    assert find_i32(empty, 7) is .None
+    assert find_i32([7], 7) == .Some(0)
+    assert find_i32([1, 2, 3, 4, 5, 6, 7], 7) == .Some(6)
+    assert find_i32([1, 2, 3, 4, 5, 6, 7], 8) is .None
+    assert find_i32([0, 0, 0, 0, 0, 0, 0, 9], 9) == .Some(7)
+    assert find_i32([0, 0, 0, 0, 0, 0, 0, 0, 9], 9) == .Some(8)
+    assert find_i32([9, 0, 0, 0, 0, 0, 0, 0, 0], 9) == .Some(0)
+    assert find_i32([-1, -2, -3, -4, -5, -6, -7, -8, -9], -9) == .Some(8)
+    assert find_i32([-1, -2, -3, -4, -5, -6, -7, -8, -9], 9) is .None
+}
+
+test "find_i32 crosses the SIMD threshold and finds tail hits" {
+    // 23, 24 and 25 literals: just below, at and above SIMD_I32_MIN.
+    for n in [23u64, 24u64, 25u64] {
+        let xs: Vec<i32> = []
+        for i in 0..n { xs.push(i.to_i32() + 1) }
+        assert find_i32(xs, 1) == .Some(0)
+        assert find_i32(xs, n.to_i32()) == .Some(n - 1)
+        assert find_i32(xs, (n + 1).to_i32()) is .None
+        assert count_i32(xs, n.to_i32()) == 1
+        assert !any_zero_i32(xs)
+        assert find_i32_either(xs, -n.to_i32()) == .Some(n - 1)
+        xs[0] = 0
+        assert any_zero_i32(xs)
+    }
+}
+
+test "find_i32 never reads past a non-multiple-of-8 tail" {
+    let xs: Vec<i32> = []
+    for i in 0..37 { xs.push(i.to_i32()) }
+    assert find_i32(xs, 0) == .Some(0)
+    assert find_i32(xs, 31) == .Some(31)
+    assert find_i32(xs, 32) == .Some(32)
+    assert find_i32(xs, 36) == .Some(36)
+    assert find_i32(xs, 37) is .None
+    assert find_i32(xs, -1) is .None
+}
+
+test "i32 scans agree with their scalar references on random data" (seed: u64, mut random: std.Tape) {
+    let checked: u64 = 0
+    for _ in 0..40 {
+        checked += 1
+        // Lengths from 0 to 69 exercise short, threshold and tail paths.
+        let n: u64 = random.pick(70)
+        let xs: Vec<i32> = []
+        for _ in 0..n {
+            // A small value range makes repeats and hits common.
+            xs.push(random.pick(13).to_i32() - 6)
+        }
+        for _ in 0..4 {
+            let needle: i32 = random.pick(15).to_i32() - 7
+            assert find_i32(xs, needle) == find_i32_scalar(xs, needle)
+            assert count_i32(xs, needle) == count_i32_scalar(xs, needle)
+            assert find_i32_either(xs, needle) == find_i32_either_scalar(xs, needle)
+        }
+        assert any_zero_i32(xs) == any_zero_i32_scalar(xs)
+        // A zero planted past every full lane block must still be seen.
+        if n >= 12 {
+            xs[n - 1] = 0
+            assert any_zero_i32(xs) == any_zero_i32_scalar(xs)
+            assert any_zero_i32(xs)
+        }
+    }
+    assert checked == 40
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures and benchmarks (`blood bench -k simd`)
+// ---------------------------------------------------------------------------
+
+/// A deterministic pseudo-random literal array of length `n` over
+/// `1..=max_var`, both polarities, with no entry equal to `absent`.
+@overflow(wrap)
+priv fn lits_fixture(n: u64, max_var: u64, absent: i32) -> Vec<i32> {
+    let xs: Vec<i32> = []
+    let state: u64 = 0x2545_f491_4f6c_dd1d
+    for _ in 0..n {
+        state = state * 6364136223846793005 + 1442695040888963407
+        let v: i32 = (state % max_var).to_i32() + 1
+        let lit: i32 = if (state >> 33) & 1 == 0 { v } else { -v }
+        xs.push(if lit == absent { lit + 1 } else { lit })
+    }
+    xs
+}
+
+/// Full scan (needle absent): `find_i32` over 4096 literals.
+pub fn bench_simd_find_i32(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        // Touch the data so the (pure) scan cannot be hoisted out of the loop.
+        xs[0] = (salt & 1).to_i32()
+        acc += find_i32(xs, 999_999) ?? 1u64
+        salt += 1
+    }
+    acc
+}
+
+/// The same full scan, scalar reference.
+pub fn bench_simd_find_i32_scalar(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += find_i32_scalar(xs, 999_999) ?? 1u64
+        salt += 1
+    }
+    acc
+}
+
+/// `find_i32` over one typical learnt-clause length (40 literals, absent).
+pub fn bench_simd_find_i32_clause(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(40, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += find_i32(xs, 999_999) ?? 1u64
+        salt += 1
+    }
+    acc
+}
+
+/// The same clause-length scan, scalar reference.
+pub fn bench_simd_find_i32_clause_scalar(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(40, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += find_i32_scalar(xs, 999_999) ?? 1u64
+        salt += 1
+    }
+    acc
+}
+
+/// Count occurrences over 4096 literals.
+pub fn bench_simd_count_i32(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += count_i32(xs, 500)
+        salt += 1
+    }
+    acc
+}
+
+/// The same count, scalar reference.
+pub fn bench_simd_count_i32_scalar(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += count_i32_scalar(xs, 500)
+        salt += 1
+    }
+    acc
+}
+
+/// Zero-presence check over 4096 literals (no zeros: full scan).
+pub fn bench_simd_any_zero_i32(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        if any_zero_i32(xs) { acc += 1 }
+        salt += 1
+    }
+    acc
+}
+
+/// The same zero check, scalar reference.
+pub fn bench_simd_any_zero_i32_scalar(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        if any_zero_i32_scalar(xs) { acc += 1 }
+        salt += 1
+    }
+    acc
+}
+
+/// Tautology scan over 4096 literals.
+pub fn bench_simd_find_i32_either(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += find_i32_either(xs, 999_999) ?? 1u64
+        salt += 1
+    }
+    acc
+}
+
+/// The same tautology scan, scalar reference.
+pub fn bench_simd_find_i32_either_scalar(mut b: std.perf.Bencher) -> u64 {
+    let xs: Vec<i32> = lits_fixture(4096, 1000, 999_999)
+    let acc: u64 = 0
+    let salt: u64 = 0
+    while b.step() {
+        xs[0] = (salt & 1).to_i32()
+        acc += find_i32_either_scalar(xs, 999_999) ?? 1u64
+        salt += 1
+    }
+    acc
+}
