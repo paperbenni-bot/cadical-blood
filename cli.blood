@@ -8,6 +8,11 @@ pub struct Solved {
     pub result: SolveResult
     /// Value of each variable: `model[v - 1]` is variable `v`.
     pub model: Vec<i8>
+    /// Search statistics of the run (printed by `--stats`).
+    pub conflicts: u64 = 0
+    pub decisions: u64 = 0
+    pub propagations: u64 = 0
+    pub restarts: u64 = 0
 }
 
 /// Parsed command line.
@@ -19,6 +24,8 @@ pub struct CliOptions {
     pub preprocess: bool = true
     /// Flip budget of the local-search phase (0 disables it).
     pub walk: u64 = 0
+    /// Print search statistics as `c` comment lines.
+    pub stats: bool = false
     /// Preprocessing knobs (see `PreprocessConfig`); the defaults are the
     /// production policy.
     pub pp_elim_cap: u64 = 0
@@ -44,6 +51,8 @@ pub fn parse_args(args: Vec<str>) -> CliOptions {
             opts.preprocess = true
         } else if arg == "--no-preprocess" {
             opts.preprocess = false
+        } else if arg == "--stats" {
+            opts.stats = true
         } else if arg == "--walk" {
             opts.walk = 100_000
         } else if arg.starts_with("--walk=") {
@@ -92,7 +101,14 @@ pub fn solve_cnf_model_with(cnf: Cnf, opts: CliOptions) -> Solved {
     }
     let result = solver.solve()
     let model: Vec<i8> = if result is .Sat { solver.model() } else { [] }
-    Solved { result, model }
+    Solved {
+        result
+        model
+        conflicts: solver.conflicts
+        decisions: solver.decisions
+        propagations: solver.propagations
+        restarts: solver.restarts
+    }
 }
 
 /// Solve `cnf` with the default pipeline (no preprocessing, no walk).
@@ -152,6 +168,11 @@ pub fn read_input(opts: CliOptions) -> str needs { std.sys.Fs, std.sys.Stdio } f
 pub fn run_text_with(text: str, opts: CliOptions) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cnf = parse_dimacs(text)
     let solved = solve_cnf_model_with(cnf, opts)
+    if opts.stats {
+        std.sys.Stdio.write_out(
+            "c conflicts ${solved.conflicts} decisions ${solved.decisions} propagations ${solved.propagations} restarts ${solved.restarts}\n",
+        )?
+    }
     if solved.result is .Sat {
         if !model_satisfies(cnf, solved.model) {
             std.sys.Stdio.eprintln("c error: solver model does not satisfy the formula")
@@ -206,6 +227,16 @@ test "run_text reports UNSAT" {
     provide { std.sys.Stdio.Capture } {
         assert run_text("p cnf 1 2\n1 0\n-1 0\n")? == 20
         assert std.sys.Stdio.Capture.stdout_text()? == "s UNSATISFIABLE\n"
+    }
+}
+
+test "stats flag prints search counters" {
+    provide { std.sys.Stdio.Capture } {
+        assert run_text_with("p cnf 1 2\n1 0\n-1 0\n", CliOptions { stats: true })? == 20
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("c conflicts ")
+        assert out.contains("decisions ")
+        assert out.contains("s UNSATISFIABLE\n")
     }
 }
 
