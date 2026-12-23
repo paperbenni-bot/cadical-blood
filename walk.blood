@@ -480,7 +480,7 @@ pub fn Solver.walk_improve(mut s: Solver, max_flips: u64) -> Option<Vec<i8>> {
 priv fn walk_worker(clauses: Vec<Vec<i32>>, init: Vec<bool>, max_var: u64,
                     seed: u64, max_flips: u64,
                     result: std.sync.Mutex<Option<Vec<i8>>>) {
-    let w = Walker.new_from(clauses.clone(), max_var, seed, init.clone())
+    let w = Walker.new_from(clauses, max_var, seed, init)
     let .Some(m) = w.run(max_flips) else { return }
     result.with { mut slot =>
         if slot is .None { slot = .Some(m.clone()) }
@@ -663,7 +663,7 @@ test "parallel walk portfolio finds a planted model" {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let clauses = planted_3sat(40, 160, 7)
         let s = Solver.new(40)
-        for c in clauses { s.add_clause(c.clone()) }
+        for c in clauses { s.add_clause(c) }
         let model = s.walk_parallel(200000)
         assert model is .Some(_)
         let .Some(m) = model else { return }
@@ -686,7 +686,7 @@ test "parallel walk portfolio on pool tasks" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let clauses = planted_3sat(50, 200, 11)
         let s = Solver.new(50)
-        for c in clauses { s.add_clause(c.clone()) }
+        for c in clauses { s.add_clause(c) }
         let model = s.walk_parallel(300000)
         assert model is .Some(_)
     }
