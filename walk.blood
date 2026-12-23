@@ -472,6 +472,63 @@ pub fn Solver.walk_improve(mut s: Solver, max_flips: u64) -> Option<Vec<i8>> {
     s.walk_improve_seeded(max_flips, seed)
 }
 
+// --- Parallel portfolio (Blood structured concurrency) -----------------
+
+/// One portfolio worker: build a walker from the shared snapshot (read
+/// captures are cloned inside the worker), run it with its seed, and
+/// publish the first model found (later workers keep the earlier one).
+priv fn walk_worker(clauses: Vec<Vec<i32>>, init: Vec<bool>, max_var: u64,
+                    seed: u64, max_flips: u64,
+                    result: std.sync.Mutex<Option<Vec<i8>>>) {
+    let w = Walker.new_from(clauses.clone(), max_var, seed, init.clone())
+    let .Some(m) = w.run(max_flips) else { return }
+    result.with { mut slot =>
+        if slot is .None { slot = .Some(m.clone()) }
+    }
+}
+
+/// Run four independent DDFW walks concurrently with Blood structured
+/// concurrency (`scope`/`fork`): the workers share the immutable clause
+/// snapshot by read-only borrow, each owns its walker and a quarter of
+/// the flip budget, and the first model found is kept.  The model is
+/// installed as saved phases (clauses and trail are untouched).
+///
+/// `needs { std.tasks.Tasks }`: `main` runs with the inline
+/// deterministic layer; tests can `provide` `PoolTasks` for real
+/// OS-thread parallelism.
+pub fn Solver.walk_parallel(mut s: Solver, max_flips: u64) -> Option<Vec<i8>>
+    needs { std.tasks.Tasks } {
+    let base = s.walk_snapshot(0)
+    let clauses = base.clauses
+    let init: Vec<bool> = []
+    for v in 0..=base.max_var { init.push(base.assignment[v]) }
+    let max_var = base.max_var
+    let share = if max_flips >= 4 { max_flips / 4 } else { max_flips }
+    let result: std.sync.Mutex<Option<Vec<i8>>> = std.sync.Mutex.new(.None)
+    scope {
+        let t0: std.tasks.Task<(), std.tasks.NoError> =
+            fork { walk_worker(clauses, init, max_var, 1, share, result) }
+        let t1: std.tasks.Task<(), std.tasks.NoError> =
+            fork { walk_worker(clauses, init, max_var, 2, share, result) }
+        let t2: std.tasks.Task<(), std.tasks.NoError> =
+            fork { walk_worker(clauses, init, max_var, 3, share, result) }
+        let t3: std.tasks.Task<(), std.tasks.NoError> =
+            fork { walk_worker(clauses, init, max_var, 4, share, result) }
+        std.tasks.Task.join_ok(move t0)
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
+    }
+    let found = std.sync.Mutex.into_inner(move result)
+    let .Some(model) = found else { return .None }
+    for v in 1..=s.max_var {
+        if v < s.phase.len() && v <= model.len() {
+            s.phase[v] = model[v - 1] > 0
+        }
+    }
+    .Some(model)
+}
+
 // --- Tests --------------------------------------------------------------
 
 /// Test helper: a planted satisfiable random 3-SAT instance.
@@ -600,4 +657,50 @@ test "solver walk_improve installs the model as phases" {
     // Phase-only: the clause database and trail are untouched.
     assert s.clauses.len() == n_clauses
     assert s.trail.len() == n_trail
+}
+
+test "parallel walk portfolio finds a planted model" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let clauses = planted_3sat(40, 160, 7)
+        let s = Solver.new(40)
+        for c in clauses { s.add_clause(c.clone()) }
+        let model = s.walk_parallel(200000)
+        assert model is .Some(_)
+        let .Some(m) = model else { return }
+        for c in clauses {
+            let sat = false
+            for l in c {
+                let v = lit_var(l)
+                let truth = if v <= m.len() { m[v - 1] > 0 } else { false }
+                if (l > 0) == truth {
+                    sat = true
+                    break
+                }
+            }
+            assert sat
+        }
+    }
+}
+
+test "parallel walk portfolio on pool tasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let clauses = planted_3sat(50, 200, 11)
+        let s = Solver.new(50)
+        for c in clauses { s.add_clause(c.clone()) }
+        let model = s.walk_parallel(300000)
+        assert model is .Some(_)
+    }
+}
+
+test "parallel walk portfolio reports no model on unsat core" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // All eight clauses over two variables: unsatisfiable.
+        let s = Solver.new(2)
+        for a in [-1i32, 1] {
+            for b in [-2i32, 2] {
+                s.add_clause([a, b])
+            }
+        }
+        assert s.walk_parallel(2000) is .None
+    }
 }
