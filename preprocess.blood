@@ -267,6 +267,22 @@ pub fn Solver.eliminate(mut s: Solver) -> u64 {
                 }
             }
         }
+        // Remember the removed clauses so a SAT model can be extended
+        // back over this variable (the extension stack of CaDiCaL).
+        let saved: Vec<Vec<i32>> = []
+        for ci in pos {
+            let copy: Vec<i32> = []
+            for lit in s.clauses[ci].lits { copy.push(lit) }
+            saved.push(copy)
+        }
+        for ci in neg {
+            let copy: Vec<i32> = []
+            for lit in s.clauses[ci].lits { copy.push(lit) }
+            saved.push(copy)
+        }
+        if !saved.is_empty() {
+            s.extension.push(ExtEntry { var: v, clauses: saved })
+        }
         for ci in pos { s.clauses[ci].garbage = true }
         for ci in neg { s.clauses[ci].garbage = true }
         eliminated += 1
@@ -542,4 +558,70 @@ test "watches and reasons stay consistent after preprocessing" {
     t.preprocess()
     pp_check_integrity(t)
     assert t.solve() is .Sat
+}
+
+/// Extend a SAT model over variables removed by elimination, in
+/// reverse elimination order.  When `v` was eliminated its clauses
+/// contained only variables that were alive then (hence either assigned
+/// by the search) or eliminated later (hence already restored here), so
+/// every saved clause is fully determined except for `v` itself.
+pub fn Solver.extend_model(mut s: Solver) {
+    let entries = std.mem.take(mut s.extension)
+    let n = entries.len()
+    for k in 0..n {
+        let ei = n - 1 - k
+        let v = entries[ei].var
+        let chosen: Option<bool> = .None
+        for candidate in [true, false] {
+            let ok = true
+            for clause in entries[ei].clauses {
+                let sat = false
+                for lit in clause {
+                    let var = lit_var(lit)
+                    if var == v {
+                        if (lit > 0) == candidate { sat = true }
+                    } else if var < s.vals.len() && s.vals[var] != 0 {
+                        if ((lit > 0) && s.vals[var] > 0) || ((lit < 0) && s.vals[var] < 0) {
+                            sat = true
+                        }
+                    }
+                }
+                if !sat { ok = false; break }
+            }
+            if ok { chosen = .Some(candidate); break }
+        }
+        if chosen is .Some(value) {
+            s.vals[v] = if value { 1 } else { -1 }
+        }
+    }
+}
+
+test "preprocessing a satisfiable formula keeps a valid model" {
+    // (1 2) (1 -2) (-1 3): eliminating 2 gives (1) and (-1 3); the model of
+    // the reduced formula must be extended back over 2.
+    let s = Solver.new(3)
+    s.add_clause([1, 2])
+    s.add_clause([1, -2])
+    s.add_clause([-1, 3])
+    let _ = s.preprocess()
+    let res = s.solve()
+    assert res is .Sat
+    let m = s.model()
+    // Check every original clause against the extended model.
+    assert pp_clause_ok(m, [1i32, 2])
+    assert pp_clause_ok(m, [1i32, -2])
+    assert pp_clause_ok(m, [-1i32, 3])
+}
+
+/// True when at least one literal of `clause` is true under `m`.
+priv fn pp_clause_ok(m: Vec<i8>, clause: Vec<i32>) -> bool {
+    for lit in clause {
+        let var = lit_var(lit)
+        if var >= 1 && var <= m.len() {
+            if (lit > 0 && m[var - 1] > 0) || (lit < 0 && m[var - 1] < 0) {
+                return true
+            }
+        }
+    }
+    false
 }

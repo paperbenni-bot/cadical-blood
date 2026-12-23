@@ -35,6 +35,13 @@ pub struct Clause {
     pub garbage: bool
 }
 
+/// A variable eliminated by preprocessing, with the clauses that
+/// contained it at elimination time (used to extend a model back).
+pub struct ExtEntry {
+    pub var: u64
+    pub clauses: Vec<Vec<i32>>
+}
+
 /// One CDCL solver instance.
 pub struct Solver {
     pub max_var: u64
@@ -68,6 +75,9 @@ pub struct Solver {
     pub reductions: u64
     /// Conflict count at which the next reduction is due.
     pub next_reduce: u64
+    /// Variables eliminated by preprocessing, in elimination order; the
+    /// model of a SAT answer is extended through this in reverse.
+    pub extension: Vec<ExtEntry>
     /// Assumption literals for the next solve, decided in order.
     pub assumptions: Vec<i32>
     /// Failed assumptions of the last solve under assumptions: literals
@@ -209,6 +219,7 @@ pub fn Solver.new(max_var: u64) -> Solver {
         propagations: 0
         reductions: 0
         next_reduce: 2000
+        extension: []
         assumptions: []
         failed: []
         watch_scratch: []
@@ -1126,6 +1137,7 @@ pub fn Solver.solve_assumptions(mut s: Solver) -> SolveResult {
                     s.assign(lit, .None)
                     s.decisions += 1
                 } else {
+                    s.extend_model()
                     return .Sat
                 }
             }
