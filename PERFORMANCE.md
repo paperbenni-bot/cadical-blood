@@ -48,6 +48,7 @@ identical); product of time ratios 0.96 with 4 of 5 instances faster.
 | Clause reduction removes 25% instead of 50% of learnt clauses (`start = 3*n/4`) | SATLIB sample product 183.8 with severe regressions (phole 1.8-2.97x, pret 1.27x, uf250 3.39x); keeping more clauses is much worse; reverted |
 | Clause reduction interval 2000 -> 5000 conflicts | SATLIB sample product 265.7 with severe regressions (uf250-077 13.96x, phole 3.19x, uf250-099 1.36x); less frequent reduction is much worse; reverted |
 | Clause reduction interval 2000 -> 1000 conflicts | SATLIB sample product 2.71 with severe regressions (uf250-077 6.15x, phole hole9 4.11x, jnh304 1.14x); more frequent reduction is also worse; reverted |
+| Adaptive vivification (interval doubles when a round shortens nothing) | SATLIB sample product 0.089 but max 2.02 (phole hole9 2.02x, uf250-01 1.99x); mixed; reverted |
 | Vivification every 20k conflicts at a 2000-propagation budget | SATLIB sample product 0.23 but max 2.23 (phole hole9 2.23x, uf250-01 2.15x, uuf250-031 1.91x); mixed; reverted |
 | Restart margin mode-dependent (focused 10%, stable 25%) | SATLIB sample product 0.19 but max 2.04 (phole 2.04x, parity 1.15x, pret 1.12x); mixed; reverted |
 | Luby-only restarts (glucose restarts disabled) | SATLIB sample product 359676 with catastrophic regressions (uuf250 2.38-5.98x, phole 5.35x); reverted |
