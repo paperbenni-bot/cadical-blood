@@ -52,6 +52,8 @@ identical); product of time ratios 0.96 with 4 of 5 instances faster.
 | Vivification every 20k conflicts at a 2000-propagation budget | SATLIB sample product 0.23 but max 2.23 (phole hole9 2.23x, uf250-01 2.15x, uuf250-031 1.91x); mixed; reverted |
 | Restart margin mode-dependent (focused 10%, stable 25%) | SATLIB sample product 0.19 but max 2.04 (phole 2.04x, parity 1.15x, pret 1.12x); mixed; reverted |
 | Restart margin 1.10 -> 1.20 | SATLIB sample product 5.32 with max 1.96 (phole 1.96x, uuf250-031 1.73x); reverted |
+| Restart margin 1.10 -> 1.00 | SATLIB sample product 3419.5 with severe regressions (phole 1.82-2.93x, uf250 1.19-3.14x, uuf250 1.02-2.13x); reverted |
+| Failed-literal probing every 50k conflicts, 5000-propagation budget (kept vivify) | SATLIB sample product 0.206 but max 2.00 (phole hole9 2.00x, uf250-01 1.75x, pret150_60 1.24x); mixed; reverted |
 | Always-focused mode (`stabilizing()` returns false) | SATLIB sample product 83.5 with severe regressions (uf250 3.5-7.3x, phole 2.08-2.21x); reverted |
 | Always-stable mode (`stabilizing()` returns true) | SATLIB sample product 1.34e25 with catastrophic timeouts (uf250/uuf250/pret/phole); reverted |
 | Disabling learned-clause minimization (`s.minimize_learnt` skipped) | SATLIB sample product 33.9 with severe regressions (phole 6.36x, uuf250 2.34x, uf250 3.40x); minimization is essential; reverted |
