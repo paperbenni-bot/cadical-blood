@@ -1017,7 +1017,7 @@ pub fn Solver.reduce_db(mut s: Solver) -> bool {
     }
     let n = idxs.len()
     if n < 2 { return false }
-    idxs.sort_by({ (a: u64, b: u64) -> std.Ordering => clause_priority(s, a, b) })
+    idxs.sort_unstable_by({ (a: u64, b: u64) -> std.Ordering => clause_priority(s, a, b) })
     let half = idxs.len() / 2
     for k in half..idxs.len() {
         let ci = idxs[k]

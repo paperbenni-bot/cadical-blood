@@ -20,7 +20,7 @@ memory-safe Blood code (no raw pointers, no `unsafe`).
 
 ## Verification and testing
 
-- 68 unit tests (including seeded property tests against brute force,
+- 89 unit tests (including seeded property tests against brute force,
   model validation, LRAT-adjacent invariants of learned clauses, and
   incremental-vs-one-shot checks).
 - **Blood-native verification** (`contracts.blood`): refinement types
@@ -41,14 +41,14 @@ memory-safe Blood code (no raw pointers, no `unsafe`).
 
 On 8 shared instances (sequential, min of up to 3 attempts, 60 s
 timeout) the geomean wall-time ratio versus upstream CaDiCaL 3.1.0 is
-**0.982 for the Rust rewrite** and **0.73 for this Blood solver**
+**0.982 for the Rust rewrite** and **0.70 for this Blood solver**
 (faster than upstream on geomean; the one sustained loss left is the
-prime4294967297 factoring instance at ~1.4x). Details and the shared
+prime4294967297 factoring instance at ~1.33x). Details and the shared
 chart: <https://paperbenni-bot.github.io/cadical>.
 
 ## Build and test
 
-Requires the Blood toolchain (`blood`) and Clang 16+.
+Requires the Blood 0.0.21 toolchain (`blood`) and Clang 16+.
 
 ```sh
 blood test      # run the test suite

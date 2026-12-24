@@ -100,7 +100,7 @@ pub fn Solver.vivify_round(mut s: Solver, budget: u64) -> ViviStats {
         if ci < protected.len() && protected[ci] { continue }
         cands.push(ci)
     }
-    cands.sort_by({ (a: u64, b: u64) -> std.Ordering => vivi_priority(s, a, b) })
+    cands.sort_unstable_by({ (a: u64, b: u64) -> std.Ordering => vivi_priority(s, a, b) })
     let base = s.propagations
     let dirty = false
     for ci in cands {

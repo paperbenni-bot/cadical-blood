@@ -6,8 +6,18 @@ sequential runs, min of 2-3 attempts. Ratios are `Blood / C++` wall time
 
 ## Current state (shared 8-instance subset)
 
-Geomean **~0.71x** of C++ (Blood faster overall). The one sustained loss is
-`prime4294967297` at ~1.39x.
+Geomean **~0.70x** of C++ (Blood faster overall). The one sustained loss is
+`prime4294967297` at ~1.33x.
+
+## Toolchain
+
+Built with Blood 0.0.21 (`package.blood`, verify package lock updated to
+v0.0.21). Upgrading the compiler from 0.0.20 to 0.0.21 alone leaves the
+generated code equivalent (5-instance control set: product of time
+ratios 1.01). The 0.0.21 stdlib adds `sort_unstable_by`, now used for
+clause-reduction and vivification candidate ordering (the comparators
+are total orders including the index tie-break, so the ordering is
+identical); product of time ratios 0.96 with 4 of 5 instances faster.
 
 ## Policies that measured best (kept)
 
