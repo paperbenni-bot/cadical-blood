@@ -28,6 +28,7 @@ identical); product of time ratios 0.96 with 4 of 5 instances faster.
 | Blocking literals + local clause slice in propagation | propagate instructions -23% (callgrind), php10_9 -21% |
 | Keep low-glue clauses during reduction (glue <= 4) | add1024 36.5 s -> 11.0 s (209k -> 33k conflicts); subset unchanged; thresholds 2/4/6 equivalent |
 | Vivification during search (`vivify.blood`, 4000-propagation budget every 40k conflicts) | php10_9 5.04 -> 4.06 s (157k -> 113k conflicts), add1024 11.6 -> 11.2 s, prime4294967297 3.8 -> 3.7 s; trade-off phpseq12 28.0 -> 31.4 s. Product of time ratios 0.88; a 2000/20k variant was rejected at 1.06 |
+| Reason-side VSIDS bumping (CaDiCaL `bump_also_reason_literals`, depth 1), gated to focused mode after warm-up (`s.conflicts >= SEARCH_WARMUP`) | 5-instance control set: add1024 10.7 -> 9.3 s, phpseq12 30.3 -> 11.2 s, php10_9 4.0 -> 1.1 s, mult96 7.5 -> 7.0 s, prime4294967297 3.54 -> 3.50 s (product 0.083, all <= 1.07x). Oracle 85/85, fuzz 158/160 agree (2 timeouts: random_ksat_14 both, planted_0 ours; no mismatches/bad witnesses). Fixed an unsound ordering bug by running after `minimize_learnt` |
 
 ## Measured and rejected (do not retry without new evidence)
 
