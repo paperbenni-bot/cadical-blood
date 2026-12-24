@@ -720,35 +720,6 @@ pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
             learnt[max_i] = tmp
         }
     }
-    // Reason-side VSIDS bumping (CaDiCaL's `bump_also_reason_literals`,
-    // depth 1), gated to focused mode after warm-up.  Runs AFTER
-    // minimization so the temporary seen marks cannot corrupt
-    // `lit_redundant`.  Only activities change.
-    if !s.stable && s.conflicts >= SEARCH_WARMUP {
-        let rb_start = toclear.len()
-        for lit in learnt {
-            let vl = lit_var(lit)
-            let reason: Option<u64> = if vl < s.reasons.len() { s.reasons[vl] } else { .None }
-            if reason is .Some(r) {
-                if r < s.clauses.len() {
-                    for q in s.clauses[r].lits {
-                        if q == -lit { continue }
-                        let qv = lit_var(q)
-                        if qv >= s.seen.len() { continue }
-                        if s.seen[qv] { continue }
-                        if qv >= s.levels.len() || s.levels[qv] == 0 { continue }
-                        s.seen[qv] = true
-                        toclear.push(qv)
-                    }
-                }
-            }
-        }
-        let k = rb_start
-        while k < toclear.len() {
-            s.bump_var(toclear[k])
-            k += 1
-        }
-    }
     // Clear seen flags gathered during analysis and minimization.
     for v in toclear {
         if v < s.seen.len() { s.seen[v] = false }
