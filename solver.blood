@@ -624,7 +624,8 @@ priv fn Solver.minimize_learnt(mut s: Solver, mut learnt: Vec<i32>) {
 /// asserting literal is at index 0, the second literal has the
 /// second-highest level.
 @overflow(wrap)
-pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64) {
+pub fn Solver.analyze(mut s: Solver, confl: u64) -> (Vec<i32>, u64, u64)
+    requires confl < s.clauses.len() {
     let learnt: Vec<i32> = []
     learnt.push(0)
     let toclear: Vec<u64> = []
@@ -828,7 +829,8 @@ pub fn Solver.update_target_and_best(mut s: Solver) {
 }
 
 /// Learn a clause and assign its asserting literal.
-pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64, glue: u64) {
+pub fn Solver.learn(mut s: Solver, move learnt: Vec<i32>, bt: u64, glue: u64)
+    requires learnt.len() > 0 && bt <= s.level() {
     s.backtrack(bt)
     let ci = s.clauses.len()
     if learnt.len() == 1 {
