@@ -6,8 +6,8 @@ sequential runs, min of 2-3 attempts. Ratios are `Blood / C++` wall time
 
 ## Current state (shared 8-instance subset)
 
-Geomean **~0.64x** of C++ (Blood faster overall). The one sustained loss is
-`prime4294967297` at ~1.32x.
+Geomean **~0.70x** of C++ (Blood faster overall). The one sustained loss is
+`prime4294967297` at ~1.33x.
 
 ## Toolchain
 
@@ -28,7 +28,6 @@ identical); product of time ratios 0.96 with 4 of 5 instances faster.
 | Blocking literals + local clause slice in propagation | propagate instructions -23% (callgrind), php10_9 -21% |
 | Keep low-glue clauses during reduction (glue <= 4) | add1024 36.5 s -> 11.0 s (209k -> 33k conflicts); subset unchanged; thresholds 2/4/6 equivalent |
 | Vivification during search (`vivify.blood`, 4000-propagation budget every 40k conflicts) | php10_9 5.04 -> 4.06 s (157k -> 113k conflicts), add1024 11.6 -> 11.2 s, prime4294967297 3.8 -> 3.7 s; trade-off phpseq12 28.0 -> 31.4 s. Product of time ratios 0.88; a 2000/20k variant was rejected at 1.06 |
-| Reason-side VSIDS bumping (CaDiCaL `bump_also_reason_literals`, depth 1), gated to focused mode after warm-up (`s.conflicts >= SEARCH_WARMUP`) | 5-instance control set: add1024 10.7 -> 9.3 s, phpseq12 30.3 -> 11.2 s, php10_9 4.0 -> 1.1 s, mult96 7.5 -> 7.0 s, prime4294967297 3.54 -> 3.50 s (product 0.083, all <= 1.07x). Oracle 85/85, fuzz 158/160 agree (2 timeouts: random_ksat_14 both, planted_0 ours; no mismatches/bad witnesses). Fixed an unsound ordering bug by running after `minimize_learnt` |
 
 ## Measured and rejected (do not retry without new evidence)
 
@@ -42,6 +41,7 @@ identical); product of time ratios 0.96 with 4 of 5 instances faster.
 | Vivify every 10k conflicts at a 10%-of-ticks budget (probe disabled; diagnostics show probe units = 0) | product 1.40: phpseq12 31.7 -> 24.1 s, add1024 11.8 -> 11.0 s, prime4294967297 3.6 -> 3.3 s, but php10_9 4.0 -> 8.4 s (rounds with 1000+ shortened clauses); reverted |
 | Vivify every 10k conflicts capped at 4000 propagations | product 1.98: php9 4.2 -> 7.6 s, mult96 +14%; reverted |
 | Stable-mode-only inprocessing (probe 0 + vivify 10% ticks every 10k, runs only during stable phase) | 5-instance product 0.63: php9 4.1 -> 3.6, phpseq12 31.5 -> 24.1, add1024 11.3 -> 10.5, prime4G 3.8 -> 3.6, mult96 7.5 -> 8.1; but on the shared 8-instance subset it regressed php9_8 0.34 -> 0.41, prime65537 0.095 -> 0.113, add64 0.024 -> 0.026 (geomean 0.64 -> 0.67); reverted |
+| Reason-side VSIDS bumping (CaDiCaL `bump_also_reason_literals`, depth 1), gated to focused mode after warm-up | 5-instance control set looked like a large win (add1024 10.7 -> 9.3, phpseq12 30.3 -> 11.2, php10_9 4.0 -> 1.1, mult96 7.5 -> 7.0, prime4G 3.54 -> 3.50; product 0.083), but a 36-instance stratified SATLIB sample regressed badly (uf250-054 8.47x, uf250-099 2.60x, pret150_25 1.34x, uuf250-01 1.22x, uuf250-099 1.10x; product 2.02) and fuzz timed out on planted_0; reverted |
 | Reason-side VSIDS bumping (CaDiCaL `bump_also_reason_literals`, depth 1, all learnt literals) | unguarded: add1024 11.3 -> 7.9 s, phpseq12 31.1 -> 4.7 s, php10_9 4.0 -> 0.49 s, prime4294967297 3.6 -> 3.5 s, but mult96 7.5 -> 10.5 s (+40%) and planted_0 times out (base 3.38 s); focused-only gate still mult96 7.7 -> 10.3 s (+34%) and php10_9 4.0 -> 0.93 s; rejected |\n| Narrow Clause header (glue `u64`→`u32`, activity `f64`→`f32`: 56→48 B) | RSS −5% but time neutral (product of ratios 0.98-1.04, above the 0.95 keep bar), reverted. A flat literal arena is blocked: `preprocess`, `vivify`, `walk` and `verify` index `s.clauses` fields directly |
 | Chronological backtracking (always backjump to `level-1` instead of the second-highest level, unit clauses still rooted) | add1024 11.1 -> 45.6 s, phpseq12 30.6 -> 48.7 s, php10_9 4.1 -> 6.7 s; product of time ratios 10.21 (mult96 0.97, prime4294967297 0.98), reverted. Without the unit guard it assigned learnt units above level 0 and broke 8 prime instances (false UNSAT) |
 | VMTF queue for focused-mode decisions (CaDiCaL `queue.cpp`) | add1024 6.4 -> 10.1 s, php10_9 4.1 -> 29.2 s, prime4294967297 3.7 -> 10.3 s; product of time ratios ~35, reverted |
