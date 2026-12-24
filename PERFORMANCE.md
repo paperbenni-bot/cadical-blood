@@ -6,8 +6,8 @@ sequential runs, min of 2-3 attempts. Ratios are `Blood / C++` wall time
 
 ## Current state (shared 8-instance subset)
 
-Geomean **~0.70x** of C++ (Blood faster overall). The one sustained loss is
-`prime4294967297` at ~1.33x.
+Geomean **~0.64x** of C++ (Blood faster overall). The one sustained loss is
+`prime4294967297` at ~1.32x.
 
 ## Toolchain
 
