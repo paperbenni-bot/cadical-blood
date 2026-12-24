@@ -807,7 +807,8 @@ priv fn Solver.analyze_final(mut s: Solver, p: i32) {
 
 /// Backtrack to the given decision level, returning unassigned
 /// variables to the decision heap.
-pub fn Solver.backtrack(mut s: Solver, level: u64) {
+pub fn Solver.backtrack(mut s: Solver, level: u64)
+    requires level <= s.level() {
     if s.level() <= level { return }
     if level >= s.trail_lim.len() { return }
     s.update_target_and_best()

@@ -20,7 +20,7 @@ memory-safe Blood code (no raw pointers, no `unsafe`).
 
 ## Verification and testing
 
-- 89 unit tests (including seeded property tests against brute force,
+- 90 unit tests (including seeded property tests against brute force,
   model validation, LRAT-adjacent invariants of learned clauses, and
   incremental-vs-one-shot checks).
 - **Blood-native verification** (`contracts.blood`): refinement types

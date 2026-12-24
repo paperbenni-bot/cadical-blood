@@ -451,6 +451,119 @@ test "verify.spec proves the trail model and the mutation gate catches it" {
 }
 
 // ---------------------------------------------------------------------------
+// Model checking: trail decision levels stay non-decreasing
+// ---------------------------------------------------------------------------
+//
+// CDCL analysis relies on the trail being ordered by decision level: every
+// literal pushed later sits at a level >= all earlier ones, and backtracking
+// only removes a suffix.  The model below keeps a 4-slot trail of levels;
+// `Push` must not decrease the level and `Backtrack` may only move down.
+// The mutant allows an out-of-order push, which the invariant must catch.
+
+@derive(Eq, Hash, Copy)
+pub struct LevelTrailState {
+    pub n: u8
+    pub l0: u8
+    pub l1: u8
+    pub l2: u8
+    pub l3: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum LevelTrailAct {
+    Push { level: u8 }
+    Backtrack { to: u8 }
+    Clear
+}
+
+@derive(Copy)
+pub struct LevelTrailModel {
+    pub bug: bool
+}
+
+priv fn level_at(s: LevelTrailState, i: u8) -> u8 {
+    if i == 0 { s.l0 } else if i == 1 { s.l1 } else if i == 2 { s.l2 } else { s.l3 }
+}
+
+priv fn level_set(s: LevelTrailState, i: u8, v: u8) -> LevelTrailState {
+    let out = s
+    if i == 0 { out.l0 = v } else if i == 1 { out.l1 = v } else if i == 2 { out.l2 = v } else { out.l3 = v }
+    out
+}
+
+/// Safety invariant: the recorded levels are non-decreasing.
+priv fn levels_nondecreasing(s: LevelTrailState) -> bool {
+    if s.n <= 1 { return true }
+    let i: u8 = 0
+    while i + 1 < s.n {
+        if level_at(s, i) > level_at(s, i + 1) { return false }
+        i += 1
+    }
+    true
+}
+
+impl verify.Model<LevelTrailState, LevelTrailAct> for LevelTrailModel {
+    fn init(_m: Self, mut out: Vec<LevelTrailState>) {
+        out.push(LevelTrailState { n: 0, l0: 0, l1: 0, l2: 0, l3: 0 })
+    }
+    fn actions(_m: Self, _s: LevelTrailState, mut out: Vec<LevelTrailAct>) {
+        for level in 0..4u8 {
+            out.push(LevelTrailAct.Push { level })
+            out.push(LevelTrailAct.Backtrack { to: level })
+        }
+        out.push(LevelTrailAct.Clear)
+    }
+    fn step(m: Self, s: LevelTrailState, a: LevelTrailAct) -> Option<LevelTrailState> {
+        match a {
+            LevelTrailAct.Clear => .Some(LevelTrailState { n: 0, l0: 0, l1: 0, l2: 0, l3: 0 }),
+            LevelTrailAct.Push { level } => {
+                if s.n >= 4 { return .None }
+                if s.n > 0 && level < level_at(s, s.n - 1) && !m.bug {
+                    return .None
+                }
+                let out = level_set(s, s.n, level)
+                .Some(LevelTrailState { n: s.n + 1, l0: out.l0, l1: out.l1, l2: out.l2, l3: out.l3 })
+            }
+            LevelTrailAct.Backtrack { to } => {
+                if s.n == 0 { return .Some(s) }
+                if to > level_at(s, s.n - 1) { return .None }
+                // Drop the suffix whose levels exceed `to`.
+                let new_n: u8 = 0
+                let i: u8 = 0
+                while i < s.n {
+                    if level_at(s, i) <= to { new_n = i + 1 } else { break }
+                    i += 1
+                }
+                .Some(LevelTrailState { n: new_n, l0: s.l0, l1: s.l1, l2: s.l2, l3: s.l3 })
+            }
+        }
+    }
+    fn check(_m: Self, s: LevelTrailState, mut broken: Vec<verify.FailureId>) {
+        if !levels_nondecreasing(s) {
+            broken.push(verify.FailureId.invariant("nondecreasing", verify.FailureKind.Custom("level decreased")))
+        }
+    }
+}
+
+impl verify.Named<LevelTrailAct> for LevelTrailModel {
+    fn action_name(_m: Self, a: LevelTrailAct) -> str {
+        match a {
+            LevelTrailAct.Clear => "clear",
+            LevelTrailAct.Push { level } => "push_$level",
+            LevelTrailAct.Backtrack { to } => "backtrack_$to",
+        }
+    }
+}
+
+test "verify.spec proves the level-trail model and the mutation gate catches it" {
+    let sound = verify.spec<LevelTrailModel, LevelTrailState, LevelTrailAct>(LevelTrailModel { bug: false }).try_explore(.{ name: "level_trail" }).verdict
+    assert sound is verify.Proof.Proved { .. }
+    let mutant = verify.spec<LevelTrailModel, LevelTrailState, LevelTrailAct>(LevelTrailModel { bug: true }).try_explore(.{ name: "level_trail" }).verdict
+    assert mutant is verify.Proof.Violated { .. }
+    verify.breaks("out_of_order_push", mutant, .{}).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
 // Benchmark harness: propagation throughput on PHP(5,4)
 // ---------------------------------------------------------------------------
 //
