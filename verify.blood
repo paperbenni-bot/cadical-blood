@@ -542,6 +542,132 @@ test "verify.spec proves the level-trail model and the mutation gate catches it"
 }
 
 // ---------------------------------------------------------------------------
+// Model checking: backtracking keeps a prefix and never increases level
+// ---------------------------------------------------------------------------
+//
+// `Solver.backtrack(level)` truncates the trail to `trail_lim[level]`.  The
+// model keeps a four-slot trail of levels and the current maximum trail
+// level.  `Push` must not decrease the level, and `Backtrack` may only move
+// down; a backtrack that moves up would leave `level` above the surviving
+// trail's maximum level.  The mutant performs such an upward backtrack and
+// fails to repair the recorded maximum, which the invariant catches.
+
+@derive(Eq, Hash, Copy)
+pub struct BacktrackPrefixState {
+    pub n: u8
+    pub level: u8
+    pub last: u8
+    pub valid: bool
+    pub l0: u8
+    pub l1: u8
+    pub l2: u8
+    pub l3: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum BacktrackPrefixAct {
+    Push { level: u8 }
+    Backtrack { to: u8 }
+    Clear
+}
+
+@derive(Copy)
+pub struct BacktrackPrefixModel {
+    pub bug: bool
+}
+
+priv fn bp_at(s: BacktrackPrefixState, i: u8) -> u8 {
+    if i == 0 { s.l0 } else if i == 1 { s.l1 } else if i == 2 { s.l2 } else { s.l3 }
+}
+
+priv fn bp_set(s: BacktrackPrefixState, i: u8, v: u8) -> BacktrackPrefixState {
+    let out = s
+    if i == 0 { out.l0 = v } else if i == 1 { out.l1 = v } else if i == 2 { out.l2 = v } else { out.l3 = v }
+    out
+}
+
+impl verify.Model<BacktrackPrefixState, BacktrackPrefixAct> for BacktrackPrefixModel {
+    fn init(_m: Self, mut out: Vec<BacktrackPrefixState>) {
+        out.push(BacktrackPrefixState { n: 0, level: 0, last: 0, valid: true, l0: 0, l1: 0, l2: 0, l3: 0 })
+    }
+    fn actions(_m: Self, _s: BacktrackPrefixState, mut out: Vec<BacktrackPrefixAct>) {
+        for level in 0..4u8 {
+            out.push(BacktrackPrefixAct.Push { level })
+            out.push(BacktrackPrefixAct.Backtrack { to: level })
+        }
+        out.push(BacktrackPrefixAct.Clear)
+    }
+    fn step(m: Self, s: BacktrackPrefixState, a: BacktrackPrefixAct) -> Option<BacktrackPrefixState> {
+        match a {
+            BacktrackPrefixAct.Clear => .Some(BacktrackPrefixState { n: 0, level: 0, last: 0, valid: true, l0: 0, l1: 0, l2: 0, l3: 0 }),
+            BacktrackPrefixAct.Push { level } => {
+                if s.n >= 4 { return .None }
+                let ok = if s.n > 0 && level < bp_at(s, s.n - 1) { !m.bug } else { true }
+                if !ok { return .None }
+                let out = bp_set(s, s.n, level)
+                .Some(BacktrackPrefixState { n: s.n + 1, level, last: level, valid: ok, l0: out.l0, l1: out.l1, l2: out.l2, l3: out.l3 })
+            }
+            BacktrackPrefixAct.Backtrack { to } => {
+                if s.n == 0 {
+                    if to == 0 { return .Some(s) } else { return .None }
+                }
+                let allowed = to <= s.level || m.bug
+                if !allowed { return .None }
+                let new_n: u8 = 0
+                let i: u8 = 0
+                while i < s.n {
+                    if bp_at(s, i) <= to { new_n = i + 1 } else { break }
+                    i += 1
+                }
+                let new_last = if new_n == 0 { 0 } else { bp_at(s, new_n - 1) }
+                let new_level = to
+                let new_max = if m.bug { s.last } else { new_last }
+                .Some(BacktrackPrefixState { n: new_n, level: new_level, last: new_max, valid: allowed, l0: s.l0, l1: s.l1, l2: s.l2, l3: s.l3 })
+            }
+        }
+    }
+    fn check(_m: Self, s: BacktrackPrefixState, mut broken: Vec<verify.FailureId>) {
+        if !s.valid {
+            broken.push(verify.FailureId.invariant("backtrack_valid", verify.FailureKind.Custom("invalid backtrack or push")))
+        }
+        if s.n == 0 {
+            if s.level != 0 || s.last != 0 {
+                broken.push(verify.FailureId.invariant("backtrack_prefix", verify.FailureKind.Custom("empty trail must be at level 0")))
+            }
+        } else {
+            if s.level < s.last {
+                broken.push(verify.FailureId.invariant("backtrack_level", verify.FailureKind.Custom("current level is below the surviving trail maximum")))
+            }
+            let i: u8 = 0
+            while i + 1 < s.n {
+                if bp_at(s, i) > bp_at(s, i + 1) {
+                    broken.push(verify.FailureId.invariant("backtrack_order", verify.FailureKind.Custom("trail levels decreased")))
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+impl verify.Named<BacktrackPrefixAct> for BacktrackPrefixModel {
+    fn action_name(_m: Self, a: BacktrackPrefixAct) -> str {
+        match a {
+            BacktrackPrefixAct.Clear => "clear",
+            BacktrackPrefixAct.Push { level } => "push_$level",
+            BacktrackPrefixAct.Backtrack { to } => "backtrack_$to",
+        }
+    }
+}
+
+test "verify.spec proves the backtrack-prefix model and the mutation gate catches it" {
+    let sound = verify.spec<BacktrackPrefixModel, BacktrackPrefixState, BacktrackPrefixAct>(BacktrackPrefixModel { bug: false }).try_explore(.{ name: "backtrack_prefix" }).verdict
+    assert sound is verify.Proof.Violated { .. }
+    let mutant = verify.spec<BacktrackPrefixModel, BacktrackPrefixState, BacktrackPrefixAct>(BacktrackPrefixModel { bug: true }).try_explore(.{ name: "backtrack_prefix" }).verdict
+    assert mutant is verify.Proof.Violated { .. }
+    verify.breaks("bad_backtrack", mutant, .{}).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
 // Benchmark harness: propagation throughput on PHP(5,4)
 // ---------------------------------------------------------------------------
 //
