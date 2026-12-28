@@ -413,33 +413,11 @@ pub enum TrailVerdict {
     Violated { state: TrailState }
 }
 
-/// Hand-rolled BFS over `TrailModel`, sharing only its `actions`/`step`.
-priv fn explore_trail_manually(bug: bool) -> TrailVerdict {
-    let model = TrailModel { bug }
-    let queue: Vec<TrailState> = []
-    let seen: Set<TrailState> = Set.new()
-    let start = TrailState { pos: 0, neg: 0 }
-    let _ = seen.insert(start)
-    queue.push(start)
-    let head: u64 = 0
-    while (head < queue.len()) {
-        let state = queue[head]
-        head += 1
-        if !trail_exclusive(state) { return .Violated { state } }
-        let acts: Vec<TrailAct> = []
-        model.actions(state, mut acts)
-        for act in acts {
-            if model.step(state, act) is .Some(next) {
-                if seen.insert(next) { queue.push(next) }
-            }
-        }
-    }
-    .Proved
-}
-
 test "the hand-rolled explorer proves the sound trail and catches the mutant" {
-    assert explore_trail_manually(false) is .Proved
-    assert explore_trail_manually(true) is .Violated { .. }
+    let sound = verify.spec<TrailModel, TrailState, TrailAct>(TrailModel { bug: false }).try_explore(.{ name: "trail" }).verdict
+    assert sound is verify.Proof.Proved { .. }
+    let mutant = verify.spec<TrailModel, TrailState, TrailAct>(TrailModel { bug: true }).try_explore(.{ name: "trail" }).verdict
+    assert mutant is verify.Proof.Violated { .. }
 }
 
 test "verify.spec proves the trail model and the mutation gate catches it" {

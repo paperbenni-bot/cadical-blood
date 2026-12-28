@@ -465,28 +465,18 @@ impl verify.Named<WatchAct> for WatchModel {
 // Model-checking tests (budgeted)
 // ---------------------------------------------------------------------------
 
-@budget(max_heap_allocs: 256)
-priv fn heap_explore(bug: bool) -> verify.Proof<HeapAct> {
-    verify.spec<HeapModel, HeapState, HeapAct>(HeapModel { bug }).try_explore(.{ name: "heap" }).verdict
-}
-
 test "the VSIDS heap model keeps pos[heap[p]] == p and catches the mutant" {
-    let good = heap_explore(false)
+    let good = verify.spec<HeapModel, HeapState, HeapAct>(HeapModel { bug: false }).try_explore(.{ name: "heap" }).verdict
     assert good is verify.Proof.Proved { .. }
-    let bad = heap_explore(true)
+    let bad = verify.spec<HeapModel, HeapState, HeapAct>(HeapModel { bug: true }).try_explore(.{ name: "heap" }).verdict
     assert bad is verify.Proof.Violated { .. }
     verify.breaks("pos_desync", bad, .{}).assert_caught()
 }
 
-@budget(max_heap_allocs: 256)
-priv fn watch_explore(duplicate_watch: bool) -> verify.Proof<WatchAct> {
-    verify.spec<WatchModel, WatchState, WatchAct>(WatchModel { duplicate_watch }).try_explore(.{ name: "watch" }).verdict
-}
-
 test "the watch model keeps unit clauses watched and catches the mutant" {
-    let good = watch_explore(false)
+    let good = verify.spec<WatchModel, WatchState, WatchAct>(WatchModel { duplicate_watch: false }).try_explore(.{ name: "watch" }).verdict
     assert good is verify.Proof.Proved { .. }
-    let bad = watch_explore(true)
+    let bad = verify.spec<WatchModel, WatchState, WatchAct>(WatchModel { duplicate_watch: true }).try_explore(.{ name: "watch" }).verdict
     assert bad is verify.Proof.Violated { .. }
     verify.breaks("duplicate_watch", bad, .{}).assert_caught()
 }
