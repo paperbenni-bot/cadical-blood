@@ -418,7 +418,8 @@ pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
 
 /// Unit propagation; returns the conflicting clause if any.
 @overflow(wrap)
-pub fn Solver.propagate(mut s: Solver) -> Option<u64> {
+pub fn Solver.propagate(mut s: Solver) -> Option<u64>
+    ensures { r => if r is .Some(ci) { ci < s.clauses.len() } else { true } } {
     // Move the clause database out for the scan: the local vector's header
     // stays in registers, and since propagation only mutates the watch
     // lists and the trail, `s` stays free while `clauses` is used.  It is
