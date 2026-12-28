@@ -377,7 +377,8 @@ pub fn Solver.preprocess(mut s: Solver) -> PreprocessStats {
 /// With `rounds > 1` the pair is repeated, and with `grow_bound` the
 /// elimination bound doubles after every round (0, 1, 2, 4, ..., 16), the
 /// way CaDiCaL raises `lim.elimbound` between preprocessing rounds.
-pub fn Solver.preprocess_with(mut s: Solver, cfg: PreprocessConfig) -> PreprocessStats {
+pub fn Solver.preprocess_with(mut s: Solver, cfg: PreprocessConfig) -> PreprocessStats
+    ensures { _ => s.level() == 0 } {
     s.backtrack(0)
     let before = s.clauses.len()
     if s.inconsistent {

@@ -1008,7 +1008,8 @@ priv fn clause_priority(s: Solver, a: u64, b: u64) -> std.Ordering {
 /// and reasons are remapped to the new clause indices. Returns false when
 /// there was nothing to reduce.
 @overflow(wrap)
-pub fn Solver.reduce_db(mut s: Solver) -> bool {
+pub fn Solver.reduce_db(mut s: Solver) -> bool
+    requires s.level() == 0 {
     let protected = zeros_bool(s.clauses.len())
     for v in 1..=s.max_var {
         let reason: Option<u64> = if v < s.reasons.len() { s.reasons[v] } else { .None }

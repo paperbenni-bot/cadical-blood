@@ -6,7 +6,8 @@ namespace cadical_blood
 
 /// Probe up to `budget` propagations over the unassigned variables,
 /// returning the number of units learned.  Leaves the solver at level 0.
-pub fn Solver.probe_failed_literals(mut s: Solver, budget: u64) -> u64 {
+pub fn Solver.probe_failed_literals(mut s: Solver, budget: u64) -> u64
+    ensures { _ => s.level() == 0 } {
     if s.inconsistent { return 0 }
     s.backtrack(0)
     let learned: u64 = 0

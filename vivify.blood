@@ -88,7 +88,8 @@ priv fn vivi_priority(s: Solver, a: u64, b: u64) -> std.Ordering {
 /// are handled by the existing code) instead of rewriting the clause in
 /// place.
 @overflow(wrap)
-pub fn Solver.vivify_round(mut s: Solver, budget: u64) -> ViviStats {
+pub fn Solver.vivify_round(mut s: Solver, budget: u64) -> ViviStats
+    ensures { _ => s.level() == 0 } {
     let stats = ViviStats { tried: 0, shortened: 0, removed: 0, units: 0 }
     if s.inconsistent { return stats }
     s.backtrack(0)
