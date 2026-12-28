@@ -481,3 +481,112 @@ test "the watch model keeps unit clauses watched and catches the mutant" {
     verify.breaks("duplicate_watch", bad, .{}).assert_caught()
 }
 
+
+// ---------------------------------------------------------------------------
+// Model checking: watch-list compaction/remapping after clause deletion
+// ---------------------------------------------------------------------------
+//
+// `Solver.reduce_db` drops garbage clauses and compacts the clause vector,
+// then rewrites watch lists and reasons through `remap`.  The model below
+// has two clause slots; `Compact` may drop a garbage slot and must remap
+// every surviving watch/reason index.  The mutant forgets to remap, leaving
+// a stale index that no longer names a surviving clause.
+
+@derive(Eq, Hash, Copy)
+pub struct CompactState {
+    /// Number of live clause slots (0, 1 or 2).
+    pub n: u8
+    pub g0: bool
+    pub g1: bool
+    /// Watch entries: 0/1 = clause index, 2 = none.
+    pub w0: u8
+    pub w1: u8
+    /// Reason entry: 0/1 = clause index, 2 = none.
+    pub r: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum CompactAct {
+    MarkGarbage0
+    MarkGarbage1
+    Compact
+    Reset
+}
+
+@derive(Copy)
+pub struct CompactModel {
+    /// Forget to remap watches/reasons during compaction.
+    pub bug: bool
+}
+
+priv fn compact_map(s: CompactState, old: u8) -> u8 {
+    if old == 2 { return 2 }
+    if old == 0 {
+        if s.g0 { 2 } else { 0 }
+    } else {
+        if s.g1 { 2 } else { if s.g0 { 0 } else { 1 } }
+    }
+}
+
+impl verify.Model<CompactState, CompactAct> for CompactModel {
+    fn init(_m: Self, mut out: Vec<CompactState>) {
+        out.push(CompactState { n: 2, g0: false, g1: false, w0: 0, w1: 1, r: 0 })
+    }
+    fn actions(_m: Self, _s: CompactState, mut out: Vec<CompactAct>) {
+        out.push(CompactAct.MarkGarbage0)
+        out.push(CompactAct.MarkGarbage1)
+        out.push(CompactAct.Compact)
+        out.push(CompactAct.Reset)
+    }
+    fn step(m: Self, s: CompactState, a: CompactAct) -> Option<CompactState> {
+        match a {
+            CompactAct.Reset => .Some(CompactState { n: 2, g0: false, g1: false, w0: 0, w1: 1, r: 0 }),
+            CompactAct.MarkGarbage0 => {
+                if s.n == 0 { return .None }
+                .Some(CompactState { n: s.n, g0: true, g1: s.g1, w0: s.w0, w1: s.w1, r: s.r })
+            }
+            CompactAct.MarkGarbage1 => {
+                if s.n < 2 { return .None }
+                .Some(CompactState { n: s.n, g0: s.g0, g1: true, w0: s.w0, w1: s.w1, r: s.r })
+            }
+            CompactAct.Compact => {
+                let s0 = !s.g0
+                let s1 = !s.g1
+                let n2: u8 = (if s0 { 1 } else { 0 }) + (if s1 { 1 } else { 0 })
+                let w0 = if m.bug { s.w0 } else { compact_map(s, s.w0) }
+                let w1 = if m.bug { s.w1 } else { compact_map(s, s.w1) }
+                let r = if m.bug { s.r } else { compact_map(s, s.r) }
+                .Some(CompactState { n: n2, g0: false, g1: false, w0, w1, r })
+            }
+        }
+    }
+    fn check(_m: Self, s: CompactState, mut broken: Vec<verify.FailureId>) {
+        for w in [s.w0, s.w1] {
+            if w != 2 && w >= s.n {
+                broken.push(verify.FailureId.invariant("compact_index", verify.FailureKind.Custom("watch entry does not name a surviving clause")))
+            }
+        }
+        if s.r != 2 && s.r >= s.n {
+            broken.push(verify.FailureId.invariant("compact_reason", verify.FailureKind.Custom("reason does not name a surviving clause")))
+        }
+    }
+}
+
+impl verify.Named<CompactAct> for CompactModel {
+    fn action_name(_m: Self, a: CompactAct) -> str {
+        match a {
+            CompactAct.MarkGarbage0 => "mark_garbage_0",
+            CompactAct.MarkGarbage1 => "mark_garbage_1",
+            CompactAct.Compact => "compact",
+            CompactAct.Reset => "reset",
+        }
+    }
+}
+
+test "watch-list compaction remaps survivors and drops garbage" {
+    let good = verify.spec<CompactModel, CompactState, CompactAct>(CompactModel { bug: false }).try_explore(.{ name: "compact" }).verdict
+    assert good is verify.Proof.Proved { .. }
+    let bad = verify.spec<CompactModel, CompactState, CompactAct>(CompactModel { bug: true }).try_explore(.{ name: "compact" }).verdict
+    assert bad is verify.Proof.Violated { .. }
+    verify.breaks("stale_compact_index", bad, .{}).assert_caught()
+}
