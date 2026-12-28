@@ -419,7 +419,7 @@ pub fn Solver.add_clause(mut s: Solver, lits: Vec<i32>) {
 /// Unit propagation; returns the conflicting clause if any.
 @overflow(wrap)
 pub fn Solver.propagate(mut s: Solver) -> Option<u64>
-    ensures { r => if r is .Some(ci) { ci < s.clauses.len() } else { true } } {
+    ensures { r => if r is .Some(ci) { ci < s.clauses.len() } else { s.qhead == s.trail.len() } } {
     // Move the clause database out for the scan: the local vector's header
     // stays in registers, and since propagation only mutates the watch
     // lists and the trail, `s` stays free while `clauses` is used.  It is
@@ -781,7 +781,8 @@ priv fn Solver.analyze_final(mut s: Solver, p: i32) {
 /// Backtrack to the given decision level, returning unassigned
 /// variables to the decision heap.
 pub fn Solver.backtrack(mut s: Solver, level: u64)
-    requires level <= s.level() {
+    requires level <= s.level()
+    ensures { _ => s.level() <= level } {
     if s.level() <= level { return }
     if level >= s.trail_lim.len() { return }
     s.update_target_and_best()
